@@ -30,7 +30,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 ## Next
 
-- **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong.
+- **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong. Anaglyph (red/cyan) too, as an input format.
 - **3D VR180.**
 - **A properly smooth curved screen.** The default curve is built from flat strips and you can tell. There's an experimental smooth one behind a switch.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
