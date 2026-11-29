@@ -9,6 +9,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 ## What it does
 
 - Opens a 3D Blu-ray .iso straight from device storage and plays it in stereo
+- Point it at your movie folders and it lists every .iso it finds
 - Decodes MVC (the second eye) in software, so there's no conversion step
 - Audio: Dolby Digital, DD+, TrueHD, DTS, DTS-HD MA and LPCM, mixed down to stereo
 - PGS subtitles, with depth, size and position controls
@@ -17,7 +18,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Chapters, seeking, and resume where you left off
 - Tap the screen to show or hide the controls. Double tap to play/pause, double tap the sides to skip, pinch and drag to move the screen.
 - A lock for hand controls, so a stray pinch doesn't move anything
-- Two control layouts to pick from: a console strip or a bare timeline
+- A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark.
 
 ## What it doesn't do
 

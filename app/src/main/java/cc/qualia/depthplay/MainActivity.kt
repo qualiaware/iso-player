@@ -44,7 +44,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.7.0"
+private const val VERSION = "0.7.1"
 
 private val Ink = Color(0xFF0D1014)
 private val Card = Color(0xFF12161D)
@@ -52,6 +52,22 @@ private val Line = Color(0xFF262C38)
 private val Chip = Color(0xFF1D222C)
 private val Accent = Color(0xFF7BD8F0)
 private val Dim = Color(0xFF9AA7B4)
+
+/** Colours and shapes for one look of the control bar. */
+private data class Skin(val name: String, val panel: Color, val border: Color, val radius: Dp, val btn: Color, val btnBorder: Color, val fg: Color,
+                        val btnRadius: Dp, val accent: Color, val accentFg: Color, val text: Color, val fill: Color, val mono: Boolean, val title: Color?)
+private val Skins = listOf(
+    Skin("Console strip", Card, Line, 36.dp, Chip, Color.Transparent, Color(0xFFE9EDF3), 50.dp, Accent, Ink, Color(0xFFC5CCD8), Accent, false, null),
+    Skin("95 Charcoal", Color(0xFF2B2C30), Color(0xFF55575E), 0.dp, Color(0xFF2B2C30), Color(0xFF55575E), Color(0xFFD7D9DE), 0.dp, Color(0xFF44464D), Color.White, Color(0xFFC9CCD3), Color(0xFF7F8794), false, Color(0xFF1B2238)),
+    Skin("System 7", Color.Black, Color(0xFFB9B9B9), 0.dp, Color.Black, Color(0xFFB9B9B9), Color(0xFFD9D9D9), 8.dp, Color(0xFFD9D9D9), Color.Black, Color(0xFFD9D9D9), Color(0xFFD9D9D9), false, Color(0xFF1A1A1A)),
+    Skin("Vista Smoke", Color(0xE6141C22), Color(0x40FFFFFF), 12.dp, Color(0x1AFFFFFF), Color(0x24FFFFFF), Color(0xFFDFE7EE), 6.dp, Color(0xFF2F5F76), Color.White, Color(0xFFB7C6D1), Color(0xFF6FAEC6), false, null),
+    Skin("Terminal", Color.Black, Color(0xFF2F7A45), 0.dp, Color.Black, Color(0xFF2F7A45), Color(0xFF58C777), 0.dp, Color(0xFF0C2414), Color(0xFF7FE39A), Color(0xFF58C777), Color(0xFF58C777), true, null),
+    Skin("Mini player", Color(0xFF1F2127), Color(0xFF4A4D57), 2.dp, Color(0xFF2F3138), Color(0xFF5A5D68), Color(0xFFC8CCD6), 2.dp, Color(0xFF3A3D46), Color.White, Color(0xFF8FB8A6), Color(0xFF6F9A88), true, null),
+)
+/** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
+private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
+
+private data class Item(val uri: String, val name: String, val recent: Store.Recent?)
 
 class MainActivity : ComponentActivity(), ScreenEvents {
     private lateinit var store: Store
@@ -62,6 +78,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var disc by mutableStateOf<Disc?>(null)
     private var discUri by mutableStateOf<Uri?>(null)
     private var discName by mutableStateOf("")
+    private var fileName = ""
+    private var scanned by mutableStateOf(listOf<Pair<String, String>>())
+    private var folders by mutableStateOf(listOf<String>())
     private var resumeInfo by mutableStateOf<Store.Recent?>(null)
     private var busy by mutableStateOf(false)
     private var message by mutableStateOf<String?>(null)
@@ -86,6 +105,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         store = Store(this)
         settings = store.loadSettings()
         recents = store.recents()
+        folders = store.folders()
+        rescan()
         xr = XrScreen(this, this)
         xr.init()
         xr.onSystemRecenter { if (playingTitle != null) lifecycleScope.launch { delay(350); doRecenter() } }
@@ -95,7 +116,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Accent, surface = Card, background = Ink)) { Root() }
         }
-        intent?.data?.let { openUri(it, null, false) }
+        intent?.data?.let { openUri(it, null, true) }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -103,7 +124,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.configureTracking()
     }
 
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); intent.data?.let { openUri(it, null, false) } }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); intent.data?.let { openUri(it, null, true) } }
 
     override fun onStop() {
         super.onStop()
@@ -170,13 +191,62 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             busy = false
             if (result is Disc) {
                 val file = displayName(uri)
+                fileName = file
                 disc = result; discUri = uri
                 discName = if (result.name.isNotBlank() && result.name.any { it.isLowerCase() }) result.name else file.ifBlank { result.name.ifBlank { "Disc image" } }
                 val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() }
                 resumeInfo = r?.takeIf { it.title in result.titles.indices && it.positionMs > 0 }
-                if (autoPlay && r != null && r.title in result.titles.indices) startTitle(result.titles[r.title], r.positionMs, r.audio, r.sub)
+                if (autoPlay) {
+                    val t = result.titles.getOrNull(r?.title ?: result.main) ?: result.titles[result.main.coerceIn(0, result.titles.size - 1)]
+                    startTitle(t, if (settings.alwaysResume) r?.positionMs ?: 0 else 0, r?.audio ?: 0, r?.sub ?: -1)
+                }
             } else message = result as String
         }
+    }
+
+    /** Looks through the chosen folders (and a few levels of subfolders) for .iso files. */
+    private fun rescan() {
+        val list = folders
+        lifecycleScope.launch {
+            scanned = withContext(Dispatchers.IO) {
+                val out = ArrayList<Pair<String, String>>()
+                for (f in list) try {
+                    val tree = Uri.parse(f)
+                    fun walk(docId: String, depth: Int) {
+                        val kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
+                        contentResolver.query(kids, arrayOf("document_id", "_display_name", "mime_type"), null, null, null)?.use { c ->
+                            while (c.moveToNext() && out.size < 500) {
+                                val id = c.getString(0); val name = c.getString(1) ?: ""; val mime = c.getString(2)
+                                if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 3) walk(id, depth + 1) }
+                                else if (name.endsWith(".iso", true)) out.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString() to name)
+                            }
+                        }
+                    }
+                    walk(android.provider.DocumentsContract.getTreeDocumentId(tree), 0)
+                } catch (e: Exception) { }
+                out
+            }
+        }
+    }
+
+    private fun addFolder(uri: Uri) {
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+        folders = (folders + uri.toString()).distinct(); store.setFolders(folders); rescan()
+    }
+
+    private fun removeFolder(f: String) {
+        try { contentResolver.releasePersistableUriPermission(Uri.parse(f), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+        folders = folders - f; store.setFolders(folders); rescan()
+    }
+
+    private fun folderLabel(f: String): String = Uri.decode(f).substringAfterLast(':').ifBlank { "Storage" }
+
+    private fun items(): List<Item> {
+        val byUri = recents.associateBy { it.uri }; val byName = recents.associateBy { it.name }
+        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n]) }.toMutableList()
+        val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
+        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it)) }
+        return out.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
     }
 
     private fun closeDisc() {
@@ -237,7 +307,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val t = playingTitle ?: return
         val uri = discUri ?: return
         val pos = if (engine != 0L) Native.position(engine) else positionMs
-        store.remember(Store.Recent(uri.toString(), discName, t.index, if (pos > t.durationMs - 120_000) 0 else pos, audioIdx, subIdx))
+        store.remember(Store.Recent(uri.toString(), fileName.ifBlank { discName }, t.index, if (pos > t.durationMs - 120_000) 0 else pos, audioIdx, subIdx))
         recents = store.recents()
     }
 
@@ -250,8 +320,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.dispose()
         xr.restoreWindow()
         xr.enterHomeSpace()
-        resumeInfo = store.recents().firstOrNull { it.uri == discUri.toString() }?.takeIf { it.positionMs > 0 }
         playingTitle = null; isPlaying = false; locked = false
+        if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
+        disc = null; discUri = null; resumeInfo = null; page = "library"
     }
 
     private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; Native.setPlaying(engine, isPlaying) }
@@ -270,17 +341,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** The screen trails the viewer's gaze until the next tap on it. */
     private fun startFollowing() {
         if (playingTitle == null || following) return
-        following = true; controlsShown = false
-        xr.placeControls(false, drawerOpen)
+        following = true
         followJob = lifecycleScope.launch {
-            while (following) { xr.recenter(); xr.layout(settings); delay(50) }
+            while (following) { xr.recenter(); xr.layout(settings); xr.placeControls(controlsShown, drawerOpen); delay(50) }
         }
     }
 
     private fun stopFollowing(showControls: Boolean = true) {
         if (!following) return
         following = false; followJob?.cancel(); followJob = null
-        if (showControls && playingTitle != null) { controlsShown = true; xr.placeControls(true, drawerOpen) }
+        if (showControls && playingTitle != null) xr.placeControls(controlsShown, drawerOpen)
     }
 
     private fun seekTo(ms: Long) {
@@ -301,7 +371,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     delay(250)
                     if (engine == 0L) break
                     positionMs = Native.position(engine)
-                    if (Native.ended(engine)) { store.remember(Store.Recent(discUri.toString(), discName, t.index, 0, audioIdx, subIdx)); recents = store.recents(); stopPlayback(); break }
+                    if (Native.ended(engine)) { store.remember(Store.Recent(discUri.toString(), fileName.ifBlank { discName }, t.index, 0, audioIdx, subIdx)); recents = store.recents(); stopPlayback(); break }
                     val js = Native.stats(engine)
                     if (settings.showStats) { stats = js; diag = xr.diagnostics() }
                     if (settings.decoder == 0 && !escalated) {
@@ -320,8 +390,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     @Composable
-    private fun IconBtn(icon: ImageVector, label: String, size: Dp = 52.dp, bg: Color = Chip, fg: Color = Color(0xFFE9EDF3), onClick: () -> Unit) {
-        Surface(onClick = onClick, shape = CircleShape, color = bg, modifier = Modifier.size(size)) {
+    private fun IconBtn(icon: ImageVector, label: String, size: Dp = 52.dp, bg: Color = Chip, fg: Color = Color(0xFFE9EDF3),
+                        shape: androidx.compose.ui.graphics.Shape = CircleShape, border: Color = Color.Transparent, onClick: () -> Unit) {
+        Surface(onClick = onClick, shape = shape, color = bg, border = if (border.alpha > 0f) androidx.compose.foundation.BorderStroke(1.dp, border) else null, modifier = Modifier.size(size)) {
             Box(contentAlignment = Alignment.Center) { Icon(icon, label, tint = fg, modifier = Modifier.size(size * 0.46f)) }
         }
     }
@@ -357,10 +428,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     @Composable
     private fun Library() {
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, false) }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
+        val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
+        val all = items()
+        fun play(it: Item) = openUri(Uri.parse(it.uri), it.recent, true)
+        fun details(it: Item) = openUri(Uri.parse(it.uri), it.recent, false)
+        fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Header {
                 IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view") { applySettings(settings.copy(gallery = !settings.gallery)) }
+                IconBtn(Ic.folder, "Add a folder to scan") { folderPicker.launch(null) }
                 IconBtn(Ic.gear, "Settings") { page = "settings" }
                 Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open ISO") }
             }
@@ -368,31 +445,35 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
             Spacer(Modifier.height(22.dp))
-            if (recents.isEmpty()) Text("Nothing here yet. Open a 3D Blu-ray .iso to get started.", color = Dim)
+            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso in it shows up here, or open a single file.", color = Dim)
             else if (settings.gallery) {
-                recents.chunked(4).forEach { row ->
+                all.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        row.forEach { r ->
-                            Column(Modifier.weight(1f).clickable(enabled = !busy) { openUri(Uri.parse(r.uri), r, settings.alwaysResume) }) {
-                                Cover(r.uri, r.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                        row.forEach { it ->
+                            Column(Modifier.weight(1f).clickable(enabled = !busy) { play(it) }) {
+                                Box {
+                                    Cover(it.recent?.uri ?: it.uri, it.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                                    Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, Color(0xB0000000)) { details(it) } }
+                                }
                                 Spacer(Modifier.height(6.dp))
-                                Text(r.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text(if (r.positionMs > 0) fmtTime(r.positionMs) else "Not started", color = Dim, fontSize = 12.sp)
+                                Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                Text(status(it), color = Dim, fontSize = 12.sp)
                             }
                         }
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             } else {
-                recents.forEach { r ->
-                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { openUri(Uri.parse(r.uri), r, settings.alwaysResume) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Cover(r.uri, r.name, Modifier.width(112.dp).height(63.dp))
+                all.forEach { it ->
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { play(it) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(it.recent?.uri ?: it.uri, it.name, Modifier.width(112.dp).height(63.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(r.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(if (r.positionMs > 0) "Stopped at ${fmtTime(r.positionMs)}" else "Not started", color = Dim, fontSize = 13.sp)
+                            Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(status(it), color = Dim, fontSize = 13.sp)
                         }
-                        TextButton(onClick = { store.forget(r.uri); recents = store.recents() }) { Text("Remove") }
+                        if (it.recent != null && scanned.none { s -> s.first == it.uri }) TextButton(onClick = { store.forget(it.uri); recents = store.recents() }) { Text("Remove") }
+                        IconBtn(Ic.info, "Details", 44.dp) { details(it) }
                     }
                 }
             }
@@ -480,11 +561,26 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Spacer(Modifier.width(14.dp)); Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(12.dp))
-            Toggle("Always resume", "Picking a recent disc goes straight back to where you stopped. Off: you get the disc page first.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
+            Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
+            Text("Every .iso in these folders (and their subfolders) shows up in the library.", color = Dim, fontSize = 13.sp)
+            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
+            folders.forEach { f ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                Pill("Add folder") { folderPicker.launch(null) }
+                Pill("Rescan") { rescan() }
+            }
+            Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
             Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(0 to "Console strip", 1 to "Timeline").forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } }
+            StyleNames.withIndex().chunked(4).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                    row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } }
+                }
             }
             Toggle("Easy controls", "", s.easyControls) { applySettings(s.copy(easyControls = it)) }
             Column(Modifier.padding(start = 4.dp, bottom = 8.dp)) {
@@ -516,54 +612,66 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (!controlsShown) return@BoxWithConstraints
             val barH = if (drawerOpen) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else maxHeight
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t) }
+                Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, Skins.getOrElse(if (settings.barStyle == 0) 0 else settings.barStyle - 1) { Skins[0] }) }
                 if (drawerOpen) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
             }
         }
     }
 
     @Composable
-    private fun Bar(t: Title) {
+    private fun Bar(t: Title, k: Skin) {
         var audioMenu by remember { mutableStateOf(false) }
         var subMenu by remember { mutableStateOf(false) }
-        Surface(Modifier.fillMaxSize(), color = Card, shape = RoundedCornerShape(36.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
-            Column(Modifier.padding(horizontal = 22.dp, vertical = 10.dp), verticalArrangement = Arrangement.SpaceEvenly) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val frac = (positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    Text(fmtTime(positionMs), fontSize = 14.sp, color = Color(0xFFC5CCD8))
-                    SeekBar(frac, t, Modifier.weight(1f).padding(horizontal = 14.dp), Accent) { seekTo((it * t.durationMs).toLong()) }
-                    Text(fmtTime(t.durationMs), fontSize = 14.sp, color = Color(0xFFC5CCD8))
+        val console = k === Skins[0]
+        val bs = RoundedCornerShape(k.btnRadius)
+        val font = if (k.mono) androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default
+        @Composable fun B(icon: ImageVector, label: String, on: Boolean = false, size: Dp = 52.dp, onClick: () -> Unit) =
+            IconBtn(icon, label, size, if (on && console) Color(0xFF2B3A55) else k.btn, k.fg, bs, if (on && !console) k.fill else k.btnBorder, onClick)
+        Surface(Modifier.fillMaxSize(), color = k.panel, shape = RoundedCornerShape(k.radius), border = androidx.compose.foundation.BorderStroke(1.dp, k.border)) {
+            Column {
+                if (k.title != null) Row(Modifier.fillMaxWidth().background(k.title).padding(horizontal = 12.dp, vertical = 2.dp)) {
+                    Text("ISO Player", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = k.text)
+                    Spacer(Modifier.weight(1f))
+                    Text(fileName.ifBlank { discName }, fontSize = 12.sp, color = k.text, maxLines = 1)
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconBtn(Ic.center, "Recenter") { doRecenter() }
-                        IconBtn(Ic.curve, "Curve", bg = if (settings.curve > 0) Color(0xFF2B3A55) else Chip) { applySettings(settings.copy(curve = (settings.curve + 1) % 4), true) }
-                        IconBtn(Ic.follow, "Follow my view") { startFollowing() }
-                        IconBtn(Ic.lock, "Lock hand controls") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
+                Column(Modifier.weight(1f).padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.SpaceEvenly) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val frac = (positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        Text(fmtTime(positionMs), fontSize = 14.sp, color = k.text, fontFamily = font)
+                        SeekBar(frac, t, Modifier.weight(1f).padding(horizontal = 14.dp), k.fill) { seekTo((it * t.durationMs).toLong()) }
+                        Text(fmtTime(t.durationMs), fontSize = 14.sp, color = k.text, fontFamily = font)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconBtn(Ic.prev, "Previous chapter", 46.dp, Color.Transparent) { seekTo(t.chaptersMs.lastOrNull { it < positionMs - 3000 } ?: 0L) }
-                        TextButton(onClick = { seekTo(positionMs - 10_000) }) { Text("−10", color = Color(0xFFE9EDF3)) }
-                        IconBtn(if (isPlaying) Ic.pause else Ic.play, "Play or pause", 64.dp, Accent, Ink) { togglePlay() }
-                        TextButton(onClick = { seekTo(positionMs + 30_000) }) { Text("+30", color = Color(0xFFE9EDF3)) }
-                        IconBtn(Ic.next, "Next chapter", 46.dp, Color.Transparent) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box {
-                            IconBtn(Ic.audio, "Audio track") { audioMenu = true }
-                            DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
-                                t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; audioIdx = i; Native.setAudioTrack(engine, i) }) }
-                            }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            B(Ic.center, "Recenter") { doRecenter() }
+                            B(Ic.curve, "Curve", settings.curve > 0) { applySettings(settings.copy(curve = (settings.curve + 1) % 4), true) }
+                            B(Ic.follow, "Follow my view", following) { if (following) stopFollowing() else startFollowing() }
+                            B(Ic.lock, "Lock hand controls") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
                         }
-                        Box {
-                            IconBtn(Ic.subs, "Subtitles", bg = if (subIdx >= 0) Color(0xFF2B3A55) else Chip) { subMenu = true }
-                            DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
-                                DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; subIdx = -1; Native.setSubTrack(engine, -1) })
-                                t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; subIdx = i; Native.setSubTrack(engine, i) }) }
-                            }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconBtn(Ic.prev, "Previous chapter", 46.dp, Color.Transparent, k.fg) { seekTo(t.chaptersMs.lastOrNull { it < positionMs - 3000 } ?: 0L) }
+                            TextButton(onClick = { seekTo(positionMs - 10_000) }) { Text("−10", color = k.fg, fontFamily = font) }
+                            IconBtn(if (isPlaying) Ic.pause else Ic.play, "Play or pause", 64.dp, k.accent, k.accentFg, bs, if (console) Color.Transparent else k.btnBorder) { togglePlay() }
+                            TextButton(onClick = { seekTo(positionMs + 30_000) }) { Text("+30", color = k.fg, fontFamily = font) }
+                            IconBtn(Ic.next, "Next chapter", 46.dp, Color.Transparent, k.fg) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
                         }
-                        IconBtn(Ic.screen, "Screen settings", bg = if (drawerOpen) Accent else Color(0xFF2B3A55), fg = if (drawerOpen) Ink else Color(0xFFE9EDF3)) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
-                        IconBtn(Ic.close, "Close movie", bg = Color(0xFF3A1F24), fg = Color(0xFFFF9AA5)) { stopPlayback() }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                B(Ic.audio, "Audio track") { audioMenu = true }
+                                DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
+                                    t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; audioIdx = i; Native.setAudioTrack(engine, i) }) }
+                                }
+                            }
+                            Box {
+                                B(Ic.subs, "Subtitles", subIdx >= 0) { subMenu = true }
+                                DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
+                                    DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; subIdx = -1; Native.setSubTrack(engine, -1) })
+                                    t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; subIdx = i; Native.setSubTrack(engine, i) }) }
+                                }
+                            }
+                            B(Ic.screen, "Screen settings", drawerOpen) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
+                            if (console) IconBtn(Ic.close, "Close movie", bg = Color(0xFF3A1F24), fg = Color(0xFFFF9AA5)) { stopPlayback() } else B(Ic.close, "Close movie") { stopPlayback() }
+                        }
                     }
                 }
             }
@@ -630,7 +738,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Word("RECENTER") { doRecenter() }
                         Word("CURVE " + listOf("OFF", "1", "2", "3")[settings.curve.coerceIn(0, 3)]) { applySettings(settings.copy(curve = (settings.curve + 1) % 4), true) }
-                        Word("FOLLOW") { startFollowing() }
+                        Word("FOLLOW", if (following) Color.White else Color(0xFFAAB3C0)) { if (following) stopFollowing() else startFollowing() }
                         Word("LOCK") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {

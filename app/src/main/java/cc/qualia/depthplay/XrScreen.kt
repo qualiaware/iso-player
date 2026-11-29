@@ -179,6 +179,8 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         if (root == null || builtKind != kind) {
             dispose()
             root = Entity.create(s, "screen", Pose(centre(st), facing()))
+            // Without a parent the entity is not part of the scene and nothing under it is drawn.
+            try { root?.parent = s.scene.activitySpace } catch (t: Throwable) { note("parent: $t") }
             var shapes: List<SurfaceEntity.Shape>? = null
             if (kind == 2) {
                 try { shapes = listOf(curvedMesh(w, h, radiusFor(st))) } catch (t: Throwable) { note("mesh: $t"); kind = 1 }
@@ -334,6 +336,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             if (ring == null) {
                 val v = RingView(activity); ringView = v
                 ring = PanelEntity.create(s, v, IntSize2d(200, 200), "hold-ring")
+                try { ring?.parent = s.scene.activitySpace } catch (t: Throwable) { }
             }
             ringView?.progress = progress
             val pos = (at ?: centre(events.settings())) - forward * 0.12f
@@ -376,7 +379,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val mPerPx = if (oldPx.width > 0) oldM.width / oldPx.width else 0.0007f
             val wPx = if (drawer) BAR_W + DRAWER_W else BAR_W
             val hPx = if (drawer) DRAWER_H else BAR_H
-            panel.sizeInPixels = IntSize2d(wPx, hPx)
+            if (oldPx.width != wPx || oldPx.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
             if (haveAnchor) {
                 val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -30f)
                 // Keep the bar itself where it was: the window grows to the right and upward when the drawer opens.

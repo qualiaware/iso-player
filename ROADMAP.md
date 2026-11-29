@@ -16,6 +16,12 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - "Follow me": the screen trails your view until you tap it
 - A less cluttered title list when you open a disc, with cover art when the disc has it
 
+## Done in 0.7.1
+
+- Picture fix (0.7.0 shipped with sound and no video)
+- Folder scanning, gallery by default, details button, back to the library when a movie closes
+- Five retro control themes
+
 ## Next
 
 - **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong.
