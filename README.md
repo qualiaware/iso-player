@@ -43,10 +43,10 @@ The decoder setting defaults to Auto: it starts single threaded and switches to 
 
 ## Building
 
-You need the Android SDK (platform `android-37.1`), NDK 28.2 and Gradle 9.
+You need the Android SDK (platform `android-37.1`) and NDK 28.2. The Gradle wrapper pulls Gradle 9 itself.
 
 ```
-ANDROID_HOME=/path/to/sdk gradle :app:assembleRelease
+ANDROID_HOME=/path/to/sdk ./gradlew :app:assembleRelease
 ```
 
 FFmpeg is prebuilt in `third_party/ffmpeg/android-arm64`. To rebuild it, see `tools/build_ffmpeg.sh`.
