@@ -1,0 +1,100 @@
+package cc.qualia.depthplay
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class Track(val lang: String, val codec: String = "", val layout: String = "") {
+    val label: String get() = listOf(lang.uppercase().ifBlank { "UND" }, codec, layout).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+data class Title(
+    val index: Int, val playlist: Int, val durationMs: Long, val is3D: Boolean,
+    val audio: List<Track>, val subs: List<Track>, val chaptersMs: List<Long>,
+)
+
+data class Disc(val name: String, val main: Int, val titles: List<Title>)
+
+fun parseDisc(json: String): Disc {
+    val o = JSONObject(json)
+    val ts = o.getJSONArray("titles")
+    val titles = (0 until ts.length()).map { i ->
+        val t = ts.getJSONObject(i)
+        fun tracks(a: JSONArray) = (0 until a.length()).map { k ->
+            val x = a.getJSONObject(k); Track(x.optString("lang"), x.optString("codec"), x.optString("layout"))
+        }
+        val ch = t.getJSONArray("chaptersMs")
+        Title(i, t.getInt("playlist"), t.getLong("durationMs"), t.getBoolean("is3D"),
+            tracks(t.getJSONArray("audio")), tracks(t.getJSONArray("subs")), (0 until ch.length()).map { ch.getLong(it) })
+    }
+    return Disc(o.optString("name"), o.optInt("main", 0), titles)
+}
+
+fun fmtTime(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    return "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60)
+}
+
+/** Everything the viewer can adjust; saved between runs. */
+data class Settings(
+    val mode: Int = 0,               // 0 = 3D, 1 = 2D
+    val swapEyes: Boolean = false,
+    val brightness: Float = 1f,
+    val roomDim: Float = 0f,         // 0 = see the room, 1 = dark
+    val convergence: Float = 0f,     // percent of width
+    val zoom: Float = 1f,
+    val width: Float = 3.2f,         // metres
+    val distance: Float = 3.5f,      // metres
+    val height: Float = 0f,          // metres above eye line
+    val curve: Int = 0,              // 0 flat, 1 gentle, 2 medium, 3 deep
+    val subDepth: Float = 0.4f,      // percent of width
+    val subScale: Float = 1f,
+    val subShift: Float = 0f,        // percent of height
+    val decoder: Int = 0,            // 0 auto, 1 single thread, 2 multi thread
+    val showStats: Boolean = false,
+)
+
+class Store(ctx: Context) {
+    private val p = ctx.getSharedPreferences("depthplay", Context.MODE_PRIVATE)
+
+    fun loadSettings(): Settings {
+        val s = p.getString("settings", null) ?: return Settings()
+        return try {
+            val o = JSONObject(s); val d = Settings()
+            Settings(o.optInt("mode", d.mode), o.optBoolean("swap", d.swapEyes), o.optDouble("bright", 1.0).toFloat(),
+                o.optDouble("dim", 0.0).toFloat(), o.optDouble("conv", 0.0).toFloat(), o.optDouble("zoom", 1.0).toFloat(),
+                o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
+                o.optDouble("height", 0.0).toFloat(), o.optInt("curve", 0), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
+                o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false))
+        } catch (e: Exception) { Settings() }
+    }
+
+    fun saveSettings(s: Settings) {
+        val o = JSONObject().put("mode", s.mode).put("swap", s.swapEyes).put("bright", s.brightness.toDouble()).put("dim", s.roomDim.toDouble())
+            .put("conv", s.convergence.toDouble()).put("zoom", s.zoom.toDouble()).put("width", s.width.toDouble()).put("dist", s.distance.toDouble())
+            .put("height", s.height.toDouble()).put("curve", s.curve).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
+            .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
+        p.edit().putString("settings", o.toString()).apply()
+    }
+
+    data class Recent(val uri: String, val name: String, val title: Int, val positionMs: Long, val audio: Int, val sub: Int)
+
+    fun recents(): List<Recent> = try {
+        val a = JSONArray(p.getString("recents", "[]"))
+        (0 until a.length()).map { val o = a.getJSONObject(it)
+            Recent(o.getString("uri"), o.getString("name"), o.optInt("title", -1), o.optLong("pos", 0), o.optInt("audio", 0), o.optInt("sub", -1)) }
+    } catch (e: Exception) { emptyList() }
+
+    fun remember(r: Recent) {
+        val list = (listOf(r) + recents().filter { it.uri != r.uri }).take(12)
+        val a = JSONArray()
+        list.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
+        p.edit().putString("recents", a.toString()).apply()
+    }
+
+    fun forget(uri: String) {
+        val a = JSONArray()
+        recents().filter { it.uri != uri }.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
+        p.edit().putString("recents", a.toString()).apply()
+    }
+}

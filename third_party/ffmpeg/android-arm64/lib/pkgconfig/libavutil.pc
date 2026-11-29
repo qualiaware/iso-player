@@ -1,0 +1,14 @@
+prefix=/home/claude/build/ffmpeg-android/install
+exec_prefix=${prefix}
+libdir=/home/claude/build/ffmpeg-android/install/lib
+includedir=/home/claude/build/ffmpeg-android/install/include
+
+Name: libavutil
+Description: FFmpeg utility library
+Version: 60.8.103
+Requires: 
+Requires.private: 
+Conflicts:
+Libs: -L${libdir}  -lavutil -lm -latomic -landroid -lmediandk -pthread
+Libs.private: 
+Cflags: -I${includedir}
