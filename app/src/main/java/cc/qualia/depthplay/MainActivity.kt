@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.8.0"
+private const val VERSION = "0.8.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -533,7 +533,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 CompositionLocalProvider(LocalContentColor provides k.fg) {
                     Column {
                         TitleBar(k, "")
-                        ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font, color = k.fg)) {
+                        ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (disc != null) DiscPage(disc!!) else Library() }
                         }
                     }
@@ -554,12 +554,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (k.words) {
                 // text looks: a bracketed command, inverse video when it is the main action or switched on
                 val hot = role == PLAY || role == ON || hovered
-                Box(Modifier.defaultMinSize(minHeight = 40.dp).background(if (hot) k.fill else Color.Transparent).clickable(interactionSource = src, indication = null, onClick = onClick).padding(horizontal = 5.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.defaultMinSize(minHeight = 40.dp).background(if (hovered) Color.White else if (hot) k.fill else Color.Transparent).clickable(interactionSource = src, indication = null, onClick = onClick).padding(horizontal = 5.dp), contentAlignment = Alignment.Center) {
                     Text("[" + wordFor(label, icon === Ic.pause) + "]", color = if (hot) Color.Black else k.fg, fontFamily = k.font, fontSize = 22.sp, maxLines = 1, softWrap = false)
                 }
             } else {
                 val circle = k === Skins[0] || (role == PLAY && k.orb)
-                val tint = when { role == ON && k.invertOn -> Color.Black; hovered && k.hardShadow && role == NORMAL -> Color.Black; role == PLAY -> k.accentFg; role == DANGER && k.danger != null -> k.dangerFg; role == OVERLAY -> Color.White; else -> k.fg }
+                val tint = when { role == ON && k.invertOn -> Color.Black; hovered && k.hardShadow && role != OVERLAY -> Color.Black; role == PLAY -> k.accentFg; role == DANGER && k.danger != null -> k.dangerFg; role == OVERLAY -> Color.White; else -> k.fg }
                 Box(Modifier.size(size).skinFace(k, role, circle, hovered).clickable(interactionSource = src, indication = null, onClick = onClick), contentAlignment = Alignment.Center) {
                     Icon(icon, label, tint = tint, modifier = Modifier.size(size * 0.46f))
                 }
@@ -981,6 +981,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         Box(Modifier.fillMaxSize().skinPanel(k, if (k === Skins[0]) 26.dp else k.radius)) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (s.showStats) StatsBlock()
                 Text("Look", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 StyleNames.withIndex().chunked(3).forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } } }
@@ -1021,7 +1022,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift), true) }
                     Pill("Stats", s.showStats) { applySettings(s.copy(showStats = !s.showStats)) }
                 }
-                if (s.showStats && stats.isNotBlank()) StatsBlock()
             }
             }
         }
@@ -1029,12 +1029,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     @Composable
     private fun StatsBlock() {
-        val o = try { JSONObject(stats) } catch (e: Exception) { return }
-        val ms = o.optDouble("decodeMs")
-        Text("%dx%d %s · decode %.1f ms (needs < 41.7) · shown %d · late %d · stalls %d · errors %d · audio gaps %d · %s\n%s\n%s".format(
-            o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
-            o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread",
-            o.optString("gl"), diag),
-            fontSize = 11.sp, lineHeight = 14.sp, color = if (ms > 38) Color(0xFFFF8A80) else dim)
+        val o = try { JSONObject(stats.ifBlank { "{}" }) } catch (e: Exception) { JSONObject() }
+        val ms = o.optDouble("decodeMs", 0.0)
+        val head = if (fileMode) "file · $fileInfo · system decoder"
+            else "%dx%d %s · decode %.1f ms (needs < 41.7) · shown %d · late %d · stalls %d · errors %d · audio gaps %d · %s\n%s".format(
+                o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
+                o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread", o.optString("gl"))
+        Text(head + "\n" + diag.ifBlank { xr.diagnostics() }, Modifier.fillMaxWidth().background(Color(0x66000000)).padding(8.dp),
+            fontSize = 11.sp, lineHeight = 14.sp, color = if (ms > 38) Color(0xFFFF8A80) else Color(0xFFD0D6DE))
     }
+
 }

@@ -77,7 +77,7 @@ class Store(private val ctx: Context) {
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
                 o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
-                o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("meshVariant", 0))
+                o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0))
         } catch (e: Exception) { Settings() }
     }
 
@@ -86,7 +86,7 @@ class Store(private val ctx: Context) {
             .put("conv", s.convergence.toDouble()).put("zoom", s.zoom.toDouble()).put("width", s.width.toDouble()).put("dist", s.distance.toDouble())
             .put("height", s.height.toDouble()).put("curveAmt", s.curve.toDouble()).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
-            .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("meshVariant", s.meshVariant)
+            .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
         p.edit().putString("settings", o.toString()).apply()
     }
 

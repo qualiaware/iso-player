@@ -116,9 +116,10 @@ fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean, hot: Boolean = false)
     if (hot && (k.gloss || k.orb) && role != OVERLAY) { val o = 4.dp.toPx(); drawRoundRect(k.fill.copy(alpha = 0.30f), Offset(-o, -o), Size(size.width + 2 * o, size.height + 2 * o), CornerRadius(r + o)) }
     if (k.hardShadow && role != OVERLAY) drawRoundRect(k.btnBorder, Offset(3.dp.toPx(), 3.dp.toPx()), size, cr)
     val solid = when (role) {
-        PLAY -> k.accent; DANGER -> k.danger ?: k.btn; OVERLAY -> Color(0xB0000000)
+        OVERLAY -> Color(0xB0000000)
         ON -> if (k.invertOn) k.fill else k.onColor ?: k.btn
-        else -> if (hot && k.hardShadow) k.fill else k.btn      // 1-bit looks flip to inverse under the pointer
+        else -> if (hot && k.hardShadow) k.fill           // 1-bit looks flip to inverse under the pointer, whatever the button
+                else when (role) { PLAY -> k.accent; DANGER -> k.danger ?: k.btn; else -> k.btn }
     }
     val br = if (role == NORMAL || (role == ON && !k.invertOn) || (role == DANGER && k.danger == null)) k.btnBrush else null
     if (br != null) drawRoundRect(Brush.verticalGradient(br), cornerRadius = cr) else drawRoundRect(solid, cornerRadius = cr)

@@ -59,6 +59,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private var root: Entity? = null
     private var facets: List<SurfaceEntity> = emptyList()
     private var builtKind = -1                      // 0 flat, 1 strips, 2 mesh
+    private var proxy: SurfaceEntity? = null         // unseen flat sheet behind a curved picture that catches the pointer
     private var aspect = 16f / 9f                   // shape of the picture, width over height
     private var stereo: SurfaceEntity.StereoMode = SurfaceEntity.StereoMode.SIDE_BY_SIDE
     private var disc = true                         // disc playback draws its own side-by-side frames at a fixed size
@@ -214,9 +215,24 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         root?.setPose(Pose(centre(st), facing()))
         facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
+        if (builtKind != 2) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
         when (builtKind) {
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
-            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
+            2 -> {
+                try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
+                // A curved sheet doesn't receive pointer events, so a flat one sits just behind it, hidden by it, and takes them.
+                try {
+                    val r = radiusFor(st); val chord = 2f * r * sin((w / r) / 2f)
+                    val size = FloatSize2d(chord * 0.96f, h * 0.96f)
+                    val p = proxy ?: SurfaceEntity.create(s, Pose.Identity, SurfaceEntity.Shape.Quad(size), SurfaceEntity.StereoMode.MONO).also {
+                        it.parent = root
+                        it.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) })
+                        proxy = it
+                    }
+                    p.shape = SurfaceEntity.Shape.Quad(size)
+                    p.setPose(Pose(Vector3(0f, 0f, -0.03f), Quaternion.Identity))
+                } catch (t: Throwable) { note("proxy: $t") }
+            }
             else -> {
                 val radius = radiusFor(st)
                 val step = (w / radius) / k
@@ -559,6 +575,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         toastGen++; try { toast?.setEnabled(false) } catch (t: Throwable) { }
         facets.forEach { try { it.dispose() } catch (t: Throwable) { } }
         facets = emptyList()
+        try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null
         try { root?.dispose() } catch (t: Throwable) { }
         root = null; builtKind = -1
         ptrs.clear(); lastDir.clear()
