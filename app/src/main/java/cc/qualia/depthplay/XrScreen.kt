@@ -363,9 +363,23 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     // ------------------------------------------------------------------ the control bar (the app's own window)
 
     private var mPerPx = 0f
+    private var drawerPanel: PanelEntity? = null
+
+    /** Gives the settings drawer its own panel so it can be angled toward the viewer. False means it stays inside the bar's window. */
+    fun attachDrawer(view: View): Boolean {
+        if (drawerPanel != null) return true
+        val s = session ?: return false
+        return try {
+            val p = PanelEntity.create(s, view, IntSize2d(DRAWER_W, DRAWER_H), "screen-settings")
+            p.parent = s.scene.activitySpace
+            p.setEnabled(false)
+            drawerPanel = p; true
+        } catch (t: Throwable) { note("drawer panel: $t"); false }
+    }
+    val drawerDetached: Boolean get() = drawerPanel != null
 
     /** Hides the bar at once, used while the screen is being dragged. */
-    fun fadeControls() { try { session?.scene?.mainPanelEntity?.setAlpha(0f) } catch (t: Throwable) { } }
+    fun fadeControls() { try { session?.scene?.mainPanelEntity?.setAlpha(0f); drawerPanel?.setEnabled(false) } catch (t: Throwable) { } }
 
     /**
      * The bar hangs just under the picture and is sized with it, so the two always travel together.
@@ -377,14 +391,16 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try {
             val panel = s.scene.mainPanelEntity
             val st = events.settings()
+            val dp = drawerPanel
             if (!shown) {
                 panel.setAlpha(0f)
                 panel.setPose(Pose(centre(st) + forward * 0.6f, facing()))
+                dp?.setEnabled(false)
                 return
             }
             if (mPerPx == 0f) { val px = panel.sizeInPixels; mPerPx = if (px.width > 0) panel.size.width / px.width else 0.0007f }
-            val wPx = if (drawer) BAR_W + DRAWER_W else BAR_W
-            val hPx = if (drawer) DRAWER_H else BAR_H
+            val wPx = if (drawer && dp == null) BAR_W + DRAWER_W else BAR_W
+            val hPx = if (drawer && dp == null) DRAWER_H else BAR_H
             val cur = panel.sizeInPixels
             if (cur.width != wPx || cur.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
             if (!haveAnchor) recenter()
@@ -398,6 +414,20 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) - (q * Vector3(0f, 1f, 0f)) * ((hPx - BAR_H) / 2f * u)
             panel.setPose(Pose(pos, q))
             panel.setAlpha(1f)
+            if (dp != null) {
+                if (!drawer) dp.setEnabled(false) else {
+                    // Hinged on the right end of the bar and swung toward the viewer, like the side leaf of a desk.
+                    val dpx = dp.sizeInPixels
+                    val du = (if (dpx.width > 0) dp.size.width / dpx.width else mPerPx) * scale
+                    try { dp.setScale(scale) } catch (t: Throwable) { }
+                    val dq = q * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -DRAWER_ANGLE)
+                    val hinge = barCentre + (q * Vector3(1f, 0f, 0f)) * (BAR_W / 2f * u + 0.03f)
+                    val top = BAR_H * u / 2f + DRAWER_H * du * 0.25f
+                    val c = hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f) + (q * Vector3(0f, 1f, 0f)) * (top - DRAWER_H * du / 2f)
+                    dp.setPose(Pose(c, dq))
+                    dp.setEnabled(true)
+                }
+            }
         } catch (t: Throwable) { note("controls: $t") }
     }
 
@@ -407,6 +437,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val panel = s.scene.mainPanelEntity
             panel.setAlpha(1f)
             try { panel.setScale(1f) } catch (t: Throwable) { }
+            try { drawerPanel?.setEnabled(false) } catch (t: Throwable) { }
             panel.sizeInPixels = IntSize2d(1700, 1000)
             s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
         } catch (t: Throwable) { }
@@ -446,5 +477,6 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         const val HOLD_MS = 1500L
         const val BAR_W = 1760; const val BAR_H = 330
         const val DRAWER_W = 620; const val DRAWER_H = 980
+        const val DRAWER_ANGLE = 32f
     }
 }

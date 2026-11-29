@@ -38,6 +38,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -46,7 +49,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.7.2"
+private const val VERSION = "0.7.3"
 
 private val Ink = Color(0xFF0D1014)
 private val Card = Color(0xFF12161D)
@@ -122,6 +125,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.onSystemRecenter { if (playingTitle != null) lifecycleScope.launch { delay(350); doRecenter() } }
         if (checkSelfPermission(HEAD_TRACKING) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(HEAD_TRACKING), 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // The screen-settings drawer lives in a panel of its own, so it can be turned toward the viewer.
+        try {
+            val v = androidx.compose.ui.platform.ComposeView(this)
+            v.setViewTreeLifecycleOwner(this); v.setViewTreeSavedStateRegistryOwner(this); v.setViewTreeViewModelStoreOwner(this)
+            v.setContent {
+                val k = playerSkin
+                MaterialTheme(colorScheme = darkColorScheme(primary = k.fill, onPrimary = Color.Black, surface = k.panel, onSurface = k.fg, background = k.panel, onBackground = k.fg)) {
+                    if (playingTitle != null && drawerOpen && controlsShown) Drawer()
+                }
+            }
+            xr.attachDrawer(v)
+        } catch (t: Throwable) { android.util.Log.i("isoplayer", "drawer view: $t") }
         window.setBackgroundDrawable(ColorDrawable(0))      // the player bar and its drawer are separate shapes on a clear window
         setContent {
             val k = skin
@@ -647,10 +662,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun PlayerUi(t: Title) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (!controlsShown) return@BoxWithConstraints
-            val barH = if (drawerOpen) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else maxHeight
+            val inWindow = drawerOpen && !xr.drawerDetached
+            val barH = if (inWindow) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else maxHeight
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) {
                 Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, playerSkin) }
-                if (drawerOpen) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
+                if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
             }
         }
     }
