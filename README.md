@@ -73,3 +73,9 @@ build/host/mvctest some-disc.iso 200
 - [edge264](https://github.com/tvlabs/edge264), BSD-3-Clause. This is the MVC decoder and the reason any of this works.
 - [libbluray](https://code.videolan.org/videolan/libbluray) and [libudfread](https://code.videolan.org/videolan/libudfread), LGPL-2.1+
 - [FFmpeg](https://ffmpeg.org), LGPL-2.1+ as configured here (audio decoders and PGS subtitles only)
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE). You can use it, change it and share it, but if you put out your own version it has to stay open source too.
+
+The third-party libraries above keep their own licenses.
