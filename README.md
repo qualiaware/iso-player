@@ -2,14 +2,15 @@
 
 MVC 3D .iso player for the Xreal Aura.
 
-This opens decrypted .iso files and plays them in 3D, on the fly, on the Aura.
+This opens decrypted .iso files and plays them in 3D, on the fly, on the Aura. It plays regular 3D video files too.
 
 It's early, and it has only been tested on the Aura. It's built on Android XR, so it might run on other headsets like Galaxy XR, but I haven't tried it and I'm not promising anything there.
 
 ## What it does
 
 - Opens a 3D Blu-ray .iso straight from device storage and plays it in stereo
-- Point it at your movie folders and it lists every .iso it finds
+- Point it at your movie folders and it lists every .iso and video file it finds
+- Video files too: MV-HEVC, side-by-side and over-under, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
 - Decodes MVC (the second eye) in software, so there's no conversion step
 - Audio: Dolby Digital, DD+, TrueHD, DTS, DTS-HD MA and LPCM, mixed down to stereo
 - PGS subtitles, with depth, size and position controls
@@ -24,7 +25,8 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 
 - **Encrypted discs.** It only plays unencrypted images, like a decrypted backup of a disc you own. There's no AACS or BD+ code in here and there won't be.
 - **Disc menus.** It lists the playlists on the disc and treats the longest 3D one as the main feature.
-- **MKV, MV-HEVC, SBS or VR180 files.** Not yet. See [ROADMAP.md](ROADMAP.md).
+- **MVC inside MKV.** Files like that play in 2D for now. As an .iso they play in 3D.
+- **VR180.** Not yet. See [ROADMAP.md](ROADMAP.md).
 
 ## Install
 

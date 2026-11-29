@@ -35,9 +35,16 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - A pointer on the picture
 - Themes rebuilt so each one has its own shapes, textures, fonts and seek bar
 
+## Done in 0.8.0
+
+- Video files: MV-HEVC, side-by-side and over-under, with layout and shape overrides
+- Pause/play/skip flash, per-slider reset, hover states on buttons
+
 ## Next
 
-- **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong. Anaglyph (red/cyan) too, as an input format.
+- **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
+- Subtitles, brightness and the pointer for video files, the way discs have them.
+- Anaglyph (red/cyan) as an input format.
 - **3D VR180.**
 - **HUD mode.** The screen smoothly follows your view and you can pinch it to wherever you want it in your field of view. Gestures only in that mode, with the same lock and pinch-and-hold unlock.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.

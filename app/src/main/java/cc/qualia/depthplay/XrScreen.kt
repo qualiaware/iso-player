@@ -59,6 +59,13 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private var root: Entity? = null
     private var facets: List<SurfaceEntity> = emptyList()
     private var builtKind = -1                      // 0 flat, 1 strips, 2 mesh
+    private var aspect = 16f / 9f                   // shape of the picture, width over height
+    private var stereo: SurfaceEntity.StereoMode = SurfaceEntity.StereoMode.SIDE_BY_SIDE
+    private var disc = true                         // disc playback draws its own side-by-side frames at a fixed size
+    private var nHover = 0; private var nMove = 0; private var nDown = 0; private var lastUv = "-"
+
+    /** How the incoming video is packed and what shape it is. Discs are always side by side at 16:9. */
+    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean) { stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc }
     private var head = Vector3(0f, 0f, 0f)
     private var forward = Vector3(0f, 0f, -1f)
     private var haveAnchor = false
@@ -139,7 +146,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
 
     private var meshOk = true
-    private fun kindFor(st: Settings) = if (st.curve < 0.02f) 0 else if (meshOk) 2 else 1
+    private fun kindFor(st: Settings) = if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
     // Curve is the angle the picture wraps through, up to about 100 degrees at full.
     private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
@@ -161,7 +168,8 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 val s = i / cols.toFloat(); val phi = (s - 0.5f) * theta
                 for (row in 0..1) {
                     pos.put(radius * sin(phi)); pos.put(if (row == 0) h / 2f else -h / 2f); pos.put(radius - radius * cos(phi))
-                    uv.put(if (variant and 1 != 0) s else u0 + 0.5f * s); uv.put(if (variant and 2 != 0) 1f - row else row.toFloat())
+                    // per-eye coordinates, origin at the bottom right as the system lays the picture onto a custom mesh
+                    uv.put(if (variant == 0) 1f - s else s); uv.put(1f - row)
                 }
             }
             for (i in 0 until cols) {
@@ -179,7 +187,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     fun layout(st: Settings): Array<Surface>? {
         val s = session ?: return null
         if (!haveAnchor) recenter()
-        val w = st.width; val h = w * 9f / 16f
+        val w = st.width; val h = w / aspect
         var created: Array<Surface>? = null
         var kind = kindFor(st)
         if (root == null || builtKind != kind) {
@@ -189,14 +197,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { root?.parent = s.scene.activitySpace } catch (t: Throwable) { note("parent: $t") }
             var shapes: List<SurfaceEntity.Shape>? = null
             if (kind == 2) {
-                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), 3)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
+                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st.meshVariant)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
             }
             val k = when (kind) { 0 -> 1; 2 -> 1; else -> FACETS }
             facets = (0 until k).map { i ->
                 val shape = shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
-                val e = SurfaceEntity.create(s, Pose.Identity, shape, SurfaceEntity.StereoMode.SIDE_BY_SIDE)
+                val e = SurfaceEntity.create(s, Pose.Identity, shape, stereo)
                 e.parent = root
-                try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
+                if (disc) try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
                 try { e.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) }) } catch (t: Throwable) { note("interactable: $t") }
                 e
             }
@@ -204,10 +212,11 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             created = facets.map { it.getSurface() }.toTypedArray()
         }
         root?.setPose(Pose(centre(st), facing()))
+        facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
         when (builtKind) {
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
-            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), 3) } catch (t: Throwable) { note("mesh: $t") }
+            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
             else -> {
                 val radius = radiusFor(st)
                 val step = (w / radius) / k
@@ -221,7 +230,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 }
             }
         }
-        try { s.scene.spatialEnvironment.preferredPassthroughOpacity = (1f - st.roomDim).coerceIn(0f, 1f) } catch (t: Throwable) { }
+        try { s.scene.spatialEnvironment.preferredPassthroughOpacity = (1f - st.roomDim).coerceIn(0.03f, 1f) } catch (t: Throwable) { }
         return created
     }
 
@@ -263,7 +272,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         val o = origin - c
         val ox = o.dot(right); val oy = o.dot(up); val oz = o.dot(n)
         val dx = dir.dot(right); val dy = dir.dot(up); val dz = dir.dot(n)
-        val w = st.width; val h = w * 9f / 16f
+        val w = st.width; val h = w / aspect
         val u: Float; val y: Float
         if (st.curve < 0.02f || builtKind == 0) {
             if (kotlin.math.abs(dz) < 1e-4f) return null
@@ -286,9 +295,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         val st = events.settings()
         val key: Any = ev.pointerType
         // The system pointer isn't drawn on the picture, so the app draws its own there.
+        when (ev.action) { InputEvent.Action.HOVER_MOVE, InputEvent.Action.HOVER_ENTER -> nHover++; InputEvent.Action.MOVE -> nMove++; InputEvent.Action.DOWN -> nDown++; else -> { } }
         when (ev.action) {
             InputEvent.Action.HOVER_ENTER, InputEvent.Action.HOVER_MOVE, InputEvent.Action.MOVE, InputEvent.Action.DOWN ->
-                hitUV(ev.origin, ev.direction, st).let { if (it != null && ptrs.values.none { p -> p.dragging }) events.onCursor(it.first, it.second, true) else events.onCursor(0f, 0f, false) }
+                hitUV(ev.origin, ev.direction, st).let { lastUv = if (it == null) "miss" else "%.2f,%.2f".format(it.first, it.second); if (it != null && ptrs.values.none { p -> p.dragging }) events.onCursor(it.first, it.second, true) else events.onCursor(0f, 0f, false) }
             InputEvent.Action.HOVER_EXIT, InputEvent.Action.CANCEL -> events.onCursor(0f, 0f, false)
             else -> { }
         }
@@ -306,7 +316,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 val p = ptrs[key] ?: return
                 if (!p.moved && angle(ev.direction, p.dir0) > 2.5f) {
                     p.moved = true
-                    cancelHold()
+                    if (!events.locked()) cancelHold()      // while locked the hold keeps counting even if the hand drifts
                     if (!events.locked() && st.easyControls && ptrs.size == 1) {
                         // Grab: from here the screen centre rides on the pointing ray at the distance it was grabbed.
                         val c = centre(st)
@@ -385,6 +395,51 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     }
     private fun hideRing() { try { ring?.setEnabled(false) } catch (t: Throwable) { } }
 
+    private var toast: PanelEntity? = null
+    private var toastView: ToastView? = null
+    private var toastGen = 0
+
+    /** A brief symbol over the picture: 0 play, 1 pause, 2 back, 3 forward. zone -1/0/1 puts it left, middle or right. */
+    fun flash(kind: Int, zone: Int) {
+        val s = session ?: return
+        try {
+            if (toast == null) {
+                val v = ToastView(activity); toastView = v
+                toast = PanelEntity.create(s, v, IntSize2d(260, 260), "flash").also { it.parent = s.scene.activitySpace }
+            }
+            val p = toast ?: return
+            val st = events.settings()
+            toastView?.let { it.kind = kind; it.invalidate() }
+            val q = facing(); val x = zone * st.width * 0.28f
+            val bulge = if (st.curve >= 0.02f) radiusFor(st).let { r -> r - kotlin.math.sqrt((r * r - x * x).coerceAtLeast(0f)) } else 0f
+            val base = p.size.width.takeIf { it > 0f } ?: 0.18f
+            try { p.setScale(st.width * 0.11f / base) } catch (t: Throwable) { }
+            p.setPose(Pose(centre(st) + (q * Vector3(1f, 0f, 0f)) * x - forward * (bulge + 0.1f), q))
+            p.setAlpha(0.9f); p.setEnabled(true)
+            val gen = ++toastGen
+            for (i in 1..8) ui.postDelayed({
+                if (gen == toastGen) try { if (i == 8) p.setEnabled(false) else p.setAlpha(0.9f * (1f - i / 8f)) } catch (t: Throwable) { }
+            }, 280L + i * 45L)
+        } catch (t: Throwable) { note("flash: $t") }
+    }
+
+    private class ToastView(ctx: Context) : View(ctx) {
+        var kind = 0
+        private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99000000.toInt() }
+        private val fg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt(); textAlign = Paint.Align.CENTER; textSize = 84f; isFakeBoldText = true }
+        init { setBackgroundColor(0x00000000) }
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat(); val h = height.toFloat()
+            c.drawCircle(w / 2, h / 2, w * 0.46f, bg)
+            when (kind) {
+                0 -> c.drawPath(android.graphics.Path().apply { moveTo(w * 0.40f, h * 0.30f); lineTo(w * 0.70f, h * 0.50f); lineTo(w * 0.40f, h * 0.70f); close() }, fg)
+                1 -> { c.drawRect(w * 0.36f, h * 0.31f, w * 0.45f, h * 0.69f, fg); c.drawRect(w * 0.55f, h * 0.31f, w * 0.64f, h * 0.69f, fg) }
+                2 -> c.drawText("−10", w / 2, h / 2 + 30f, fg)
+                else -> c.drawText("+10", w / 2, h / 2 + 30f, fg)
+            }
+        }
+    }
+
     private class RingView(ctx: Context) : View(ctx) {
         var progress = 0f
         private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 16f; color = 0x55FFFFFF }
@@ -446,7 +501,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { panel.setScale(scale) } catch (t: Throwable) { note("scale: $t") }
             val u = scale * mPerPx                                             // metres per pixel as shown
             val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -12f)
-            val h = st.width * 9f / 16f
+            val h = st.width / aspect
             val barCentre = centre(st) - upDir() * (h / 2f + 0.02f * st.width + BAR_H * u / 2f) - forward * 0.08f
             val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) - (q * Vector3(0f, 1f, 0f)) * ((hPx - BAR_H) / 2f * u)
             panel.setPose(Pose(pos, q))
@@ -494,12 +549,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             if (r == null) sb.append("\nscreen: not created") else
                 sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh")[builtKind.coerceIn(0, 2)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
         } catch (t: Throwable) { sb.append("\ndiag error: ").append(t.toString().take(100)) }
+        sb.append("\ninput: hover $nHover · move $nMove · down $nDown · last $lastUv")
         if (notes.isNotEmpty()) sb.append("\nnotes: ").append(notes.joinToString(" | "))
         return sb.toString()
     }
 
     fun dispose() {
         cancelHold()
+        toastGen++; try { toast?.setEnabled(false) } catch (t: Throwable) { }
         facets.forEach { try { it.dispose() } catch (t: Throwable) { } }
         facets = emptyList()
         try { root?.dispose() } catch (t: Throwable) { }

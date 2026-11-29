@@ -108,15 +108,17 @@ fun Modifier.skinPanel(k: Skin, round: Dp = k.radius): Modifier = drawBehind {
 fun Modifier.skinWell(k: Skin): Modifier = drawBehind { drawRect(k.wellColor); bevel(true) }
 
 /** The face of a button. */
-fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean): Modifier = drawBehind {
-    if (role == GHOST) return@drawBehind
+fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean, hot: Boolean = false): Modifier = drawBehind {
     val r = if (circle) size.minDimension / 2f else k.btnRadius.toPx()
     val cr = CornerRadius(r)
+    if (role == GHOST) { if (hot) { drawRoundRect(Color(0x22FFFFFF), cornerRadius = cr); drawRoundRect(k.fill, cornerRadius = cr, style = Stroke(1.5.dp.toPx())) }; return@drawBehind }
+    // glass looks light up from behind when the pointer is on them
+    if (hot && (k.gloss || k.orb) && role != OVERLAY) { val o = 4.dp.toPx(); drawRoundRect(k.fill.copy(alpha = 0.30f), Offset(-o, -o), Size(size.width + 2 * o, size.height + 2 * o), CornerRadius(r + o)) }
     if (k.hardShadow && role != OVERLAY) drawRoundRect(k.btnBorder, Offset(3.dp.toPx(), 3.dp.toPx()), size, cr)
     val solid = when (role) {
         PLAY -> k.accent; DANGER -> k.danger ?: k.btn; OVERLAY -> Color(0xB0000000)
         ON -> if (k.invertOn) k.fill else k.onColor ?: k.btn
-        else -> k.btn
+        else -> if (hot && k.hardShadow) k.fill else k.btn      // 1-bit looks flip to inverse under the pointer
     }
     val br = if (role == NORMAL || (role == ON && !k.invertOn) || (role == DANGER && k.danger == null)) k.btnBrush else null
     if (br != null) drawRoundRect(Brush.verticalGradient(br), cornerRadius = cr) else drawRoundRect(solid, cornerRadius = cr)
@@ -126,6 +128,13 @@ fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean): Modifier = drawBehin
         drawCircle(k.fill, style = Stroke(1.5.dp.toPx()))
     }
     if (k.gloss && role != OVERLAY) drawRoundRect(Color(0x1CFFFFFF), size = Size(size.width, size.height / 2f), cornerRadius = cr)
+    if (hot && !k.hardShadow) {
+        drawRoundRect(Color(0x1EFFFFFF), cornerRadius = cr)
+        if (k.bevel) {   // the dotted focus box of old dialogs
+            val i = 5.dp.toPx(); val dash = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(3f, 3f))
+            drawRect(k.fg, Offset(i, i), Size(size.width - 2 * i, size.height - 2 * i), style = Stroke(1.dp.toPx(), pathEffect = dash))
+        } else drawRoundRect(k.fill, cornerRadius = cr, style = Stroke(2.dp.toPx()))
+    }
     if (k.bevel) bevel(role == ON)
     else {
         val c = if (role == ON && !k.invertOn && k.onColor == null) k.fill else k.btnBorder

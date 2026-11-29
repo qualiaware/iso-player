@@ -16,6 +16,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +40,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.xr.scenecore.SurfaceEntity
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
@@ -49,7 +61,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.7.4"
+private const val VERSION = "0.8.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -86,6 +98,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var recents by mutableStateOf(listOf<Store.Recent>())
     private var escalated = false
     private var curvePop by mutableStateOf(false)
+    // video files (anything that isn't a disc image) play through the system decoders
+    private var exo: ExoPlayer? = null
+    private var fileLayout by mutableStateOf(0)       // 0 auto, 1 2D, 2 full SBS, 3 half SBS, 4 full over-under, 5 half over-under, 6 MV-HEVC
+    private var fileAspect by mutableStateOf(0)       // 0 auto, 1 16:9, 2 1.85, 3 2.39, 4 4:3
+    private var fileInfo by mutableStateOf("")
+    private var vidW = 0; private var vidH = 0; private var vidMv = false
+    private var fileAudio = listOf<Pair<TrackGroup, Int>>()
+    private var screenReady = false
+    private val fileMode: Boolean get() = exo != null
     private val playerSkin: Skin get() = skinFor(settings.barStyle)
     private val menuSkin: Skin get() = if (settings.themeMenus) skinFor(settings.barStyle) else Skins[0]
     private val skin: Skin get() = if (playingTitle != null) playerSkin else menuSkin
@@ -133,7 +154,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     override fun onStop() {
         super.onStop()
-        if (playingTitle != null && isPlaying) { Native.setPlaying(engine, false); isPlaying = false }
+        if (playingTitle != null && isPlaying) { pbPlay(false); isPlaying = false }
         saveResume()
     }
 
@@ -151,7 +172,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     override fun onDoubleTap(zone: Int) {
         if (playingTitle == null) return
-        when (zone) { 0 -> togglePlay(); -1 -> seekTo(positionMs - 10_000); else -> seekTo(positionMs + 10_000) }
+        when (zone) { 0 -> { togglePlay(); xr.flash(if (isPlaying) 0 else 1, 0) }; -1 -> { seekTo(positionMs - 10_000); xr.flash(2, -1) }; else -> { seekTo(positionMs + 10_000); xr.flash(3, 1) } }
     }
 
     override fun onPlaced(distance: Float?, width: Float?, final: Boolean) {
@@ -180,6 +201,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun openUri(uri: Uri, resume: Store.Recent?, autoPlay: Boolean) {
         if (busy) return
+        val nm = displayName(uri)
+        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (contentResolver.getType(uri) ?: "").startsWith("video/"))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
         closeDisc()
         busy = true; message = null; page = "library"
         lifecycleScope.launch {
@@ -226,7 +249,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             while (c.moveToNext() && out.size < 500) {
                                 val id = c.getString(0); val name = c.getString(1) ?: ""; val mime = c.getString(2)
                                 if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 3) walk(id, depth + 1) }
-                                else if (name.endsWith(".iso", true)) out.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString() to name)
+                                else if (name.endsWith(".iso", true) || store.isVideo(name)) out.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString() to name)
                             }
                         }
                     }
@@ -257,6 +280,113 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         return out.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
     }
 
+    // ------------------------------------------------------------ video files
+
+    private fun pbPlay(on: Boolean) { val x = exo; if (x != null) { if (on) x.play() else x.pause() } else if (engine != 0L) Native.setPlaying(engine, on) }
+    private fun pbSeek(ms: Long) { val x = exo; if (x != null) x.seekTo(ms) else if (engine != 0L) Native.seek(engine, ms) }
+    private fun pbSub(i: Int) { subIdx = i; if (engine != 0L) Native.setSubTrack(engine, i) }
+    private fun pbAudio(i: Int) {
+        audioIdx = i
+        val x = exo
+        if (x == null) { if (engine != 0L) Native.setAudioTrack(engine, i); return }
+        fileAudio.getOrNull(i)?.let { (g, t) -> x.trackSelectionParameters = x.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(g, t)).build() }
+    }
+
+    private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC")
+
+    /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
+    private fun resolvedLayout(): Int {
+        if (fileLayout != 0) return fileLayout
+        val n = fileName.lowercase()
+        fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
+        val shape = if (vidH > 0) vidW.toFloat() / vidH else 0f
+        return when {
+            vidMv -> 6
+            has("hsbs", "h-sbs", "half-sbs", "halfsbs") -> 3
+            has("hou", "h-ou", "htab", "half-ou", "halfou") -> 5
+            has("fsbs", "f-sbs", "full-sbs") -> 2
+            has("fou", "ftab", "full-ou") -> 4
+            has("sbs", "3dsbs") -> if (shape > 3f) 2 else 3
+            has("ou", "tab") -> if (shape in 0.01f..1.2f) 4 else 5
+            shape > 3.2f -> 2
+            else -> 1
+        }
+    }
+
+    private fun applyFileLayout() {
+        val x = exo ?: return
+        val l = resolvedLayout()
+        val w = vidW.coerceAtLeast(1).toFloat(); val h = vidH.coerceAtLeast(1).toFloat()
+        val auto = if (vidW == 0) 16f / 9f else when (l) { 2 -> (w / 2f) / h; 4 -> w / (h / 2f); else -> w / h }
+        val asp = when (fileAspect) { 1 -> 16f / 9f; 2 -> 1.85f; 3 -> 2.39f; 4 -> 4f / 3f; else -> auto }
+        val mode = when (l) {
+            2, 3 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
+            4, 5 -> SurfaceEntity.StereoMode.TOP_BOTTOM
+            6 -> if (settings.swapEyes) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
+            else -> SurfaceEntity.StereoMode.MONO
+        }
+        xr.setFormat(mode, asp, false)
+        fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "")
+        if (screenReady && playingTitle != null) {
+            if (xr.needsRebuild(settings)) x.clearVideoSurface()
+            xr.layout(settings)?.let { x.setVideoSurface(it[0]) }
+            xr.placeControls(controlsShown, drawerOpen)
+        }
+    }
+
+    private fun startFile(uri: Uri, name: String, resume: Store.Recent?) {
+        if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+        val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
+        val p = ExoPlayer.Builder(this).build()
+        exo = p; discUri = uri; fileName = name; discName = name
+        fileLayout = 0; fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
+        p.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(vs: VideoSize) {
+                if (exo !== p || vs.width == 0) return
+                vidW = (vs.width * vs.pixelWidthHeightRatio).toInt(); vidH = vs.height; applyFileLayout()
+            }
+            override fun onTracksChanged(tracks: Tracks) {
+                if (exo !== p) return
+                val au = ArrayList<Pair<TrackGroup, Int>>(); val names = ArrayList<Track>()
+                for (g in tracks.groups) {
+                    for (i in 0 until g.length) {
+                        val f = g.getTrackFormat(i)
+                        if (g.type == C.TRACK_TYPE_VIDEO && ((f.sampleMimeType ?: "") + (f.codecs ?: "")).contains("mv-hevc", true)) vidMv = true
+                        if (g.type == C.TRACK_TYPE_AUDIO) {
+                            au.add(g.mediaTrackGroup to i)
+                            names.add(Track(f.language ?: "", (f.sampleMimeType ?: "").substringAfter('/').uppercase() + (if (g.isTrackSupported(i)) "" else " (can't decode)"), if (f.channelCount > 0) "${f.channelCount}ch" else ""))
+                            if (g.isTrackSelected(i)) audioIdx = au.size - 1
+                        }
+                    }
+                }
+                fileAudio = au
+                playingTitle = playingTitle?.copy(audio = names)
+                applyFileLayout()
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (exo !== p) return
+                if (state == Player.STATE_READY && p.duration > 0 && playingTitle?.durationMs != p.duration) playingTitle = playingTitle?.copy(durationMs = p.duration)
+                if (state == Player.STATE_ENDED) { store.remember(Store.Recent(uri.toString(), name, 0, 0, 0, -1)); recents = store.recents(); stopPlayback() }
+            }
+            override fun onPlayerError(e: PlaybackException) { if (exo === p) { stopPlayback(); message = "Couldn't play $name (${e.errorCodeName})." } }
+        })
+        p.setMediaItem(MediaItem.fromUri(uri)); p.prepare()
+        val start = if (settings.alwaysResume) r?.positionMs ?: 0 else 0
+        if (start > 0) p.seekTo(start)
+        playingTitle = Title(0, 0, 0, true, emptyList(), emptyList(), emptyList())
+        positionMs = start; controlsShown = true; drawerOpen = false; locked = false; following = false; audioIdx = 0; subIdx = -1
+        xr.setFormat(SurfaceEntity.StereoMode.MONO, 16f / 9f, false)
+        xr.enterFullSpace()
+        lifecycleScope.launch {
+            var waited = 0
+            while (!xr.canShow3D() && waited < 40) { delay(100); waited++ }
+            if (exo !== p) return@launch
+            try { xr.recenter(); screenReady = true; applyFileLayout() } catch (e: Throwable) { message = "Could not create the 3D screen: ${e.message}" }
+            p.play(); isPlaying = true
+        }
+    }
+
     private fun closeDisc() {
         stopPlayback()
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
@@ -279,14 +409,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         pushRender()
         if (decoderChanged && engine != 0L) { escalated = false; Native.setDecoderThreads(engine, if (n.decoder == 2) -1 else 0) }
         if (relayout && playingTitle != null) {
-            if (xr.needsRebuild(n)) Native.setSurfaces(engine, null)     // release the old surfaces before they go away
-            xr.layout(n)?.let { Native.setSurfaces(engine, it) }
+            val x = exo
+            if (x != null) { if (screenReady) { if (xr.needsRebuild(n)) x.clearVideoSurface(); xr.layout(n)?.let { x.setVideoSurface(it[0]) } } }
+            else {
+                if (xr.needsRebuild(n)) Native.setSurfaces(engine, null)     // release the old surfaces before they go away
+                xr.layout(n)?.let { Native.setSurfaces(engine, it) }
+            }
         }
     }
 
     private fun startTitle(t: Title, startMs: Long, audio: Int, sub: Int) {
         if (engine == 0L) return
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
+        xr.setFormat(SurfaceEntity.StereoMode.SIDE_BY_SIDE, 16f / 9f, true)
         audioIdx = if (t.audio.isEmpty()) -1 else audio.coerceIn(0, t.audio.size - 1)
         subIdx = if (sub in t.subs.indices) sub else -1
         escalated = false
@@ -314,7 +449,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun saveResume() {
         val t = playingTitle ?: return
         val uri = discUri ?: return
-        val pos = if (engine != 0L) Native.position(engine) else positionMs
+        val pos = exo?.currentPosition ?: if (engine != 0L) Native.position(engine) else positionMs
         store.remember(Store.Recent(uri.toString(), fileName.ifBlank { discName }, t.index, if (pos > t.durationMs - 120_000) 0 else pos, audioIdx, subIdx))
         recents = store.recents()
     }
@@ -323,8 +458,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (playingTitle == null) return
         stopFollowing(false)
         saveResume()
-        Native.setPlaying(engine, false)
-        Native.setSurfaces(engine, null)
+        exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
+        if (engine != 0L) { Native.setPlaying(engine, false); Native.setSurfaces(engine, null) }
         xr.dispose()
         xr.restoreWindow()
         xr.enterHomeSpace()
@@ -333,7 +468,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         disc = null; discUri = null; resumeInfo = null; page = "library"
     }
 
-    private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; Native.setPlaying(engine, isPlaying) }
+    private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; pbPlay(isPlaying) }
 
     private fun toggleControls() {
         if (playingTitle == null) return
@@ -364,7 +499,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun seekTo(ms: Long) {
         val t = playingTitle ?: return
         val target = ms.coerceIn(0, (t.durationMs - 2000).coerceAtLeast(0))
-        Native.seek(engine, target); positionMs = target
+        pbSeek(target); positionMs = target
     }
 
     // ------------------------------------------------------------ UI
@@ -377,6 +512,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 var tick = 0
                 while (true) {
                     delay(250)
+                    val x = exo
+                    if (x != null) { positionMs = x.currentPosition; if (settings.showStats) { stats = "{}"; diag = xr.diagnostics() }; if (++tick % 40 == 0) saveResume(); continue }
                     if (engine == 0L) break
                     positionMs = Native.position(engine)
                     if (Native.ended(engine)) { store.remember(Store.Recent(discUri.toString(), fileName.ifBlank { discName }, t.index, 0, audioIdx, subIdx)); recents = store.recents(); stopPlayback(); break }
@@ -412,6 +549,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val hovered by src.collectIsHoveredAsState()
         var tip by remember { mutableStateOf(false) }
         LaunchedEffect(hovered) { tip = false; if (hovered) { delay(500); tip = true } }
+        val tipA by androidx.compose.animation.core.animateFloatAsState(if (tip) 1f else 0f, label = "tip")
         Box(contentAlignment = Alignment.Center) {
             if (k.words) {
                 // text looks: a bracketed command, inverse video when it is the main action or switched on
@@ -421,14 +559,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             } else {
                 val circle = k === Skins[0] || (role == PLAY && k.orb)
-                val tint = when { role == ON && k.invertOn -> Color.Black; role == PLAY -> k.accentFg; role == DANGER && k.danger != null -> k.dangerFg; role == OVERLAY -> Color.White; else -> k.fg }
-                Box(Modifier.size(size).skinFace(k, role, circle).clickable(interactionSource = src, indication = null, onClick = onClick), contentAlignment = Alignment.Center) {
+                val tint = when { role == ON && k.invertOn -> Color.Black; hovered && k.hardShadow && role == NORMAL -> Color.Black; role == PLAY -> k.accentFg; role == DANGER && k.danger != null -> k.dangerFg; role == OVERLAY -> Color.White; else -> k.fg }
+                Box(Modifier.size(size).skinFace(k, role, circle, hovered).clickable(interactionSource = src, indication = null, onClick = onClick), contentAlignment = Alignment.Center) {
                     Icon(icon, label, tint = tint, modifier = Modifier.size(size * 0.46f))
                 }
             }
             // a small name tag after hovering for a moment; drawn outside the button without moving anything
-            if (tip) Text(label, Modifier.wrapContentSize(unbounded = true).offset(y = (size / 2 + 14.dp) * (if (below) 1 else -1)).zIndex(5f)
-                .background(Color(0xF0000000), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp), fontSize = 12.sp, color = Color.White, maxLines = 1, softWrap = false)
+            // measured on its own and reported as zero size, so it can never push its neighbours around; fades up into place
+            if (tipA > 0.01f) Text(label, Modifier.layout { m, _ ->
+                val p = m.measure(androidx.compose.ui.unit.Constraints())
+                layout(0, 0) { p.place(-p.width / 2, ((size.toPx() / 2 + 16.dp.toPx() + (1f - tipA) * 8.dp.toPx()) * (if (below) 1 else -1)).toInt() - p.height / 2) }
+            }.zIndex(5f).graphicsLayer { alpha = tipA }.background(Color(0xF0000000), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+                fontSize = 12.sp, color = Color.White, maxLines = 1, softWrap = false)
         }
     }
 
@@ -480,13 +622,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
                 IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
                 IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
-                Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open ISO") }
+                Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
             }
             if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
             Spacer(Modifier.height(22.dp))
-            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso in it shows up here, or open a single file.", color = dim)
+            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file.", color = dim)
             else if (settings.gallery) {
                 all.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -497,7 +639,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                     Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, OVERLAY) { details(it) } }
                                 }
                                 Spacer(Modifier.height(6.dp))
-                                Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                                 Text(status(it), color = dim, fontSize = 12.sp)
                             }
                         }
@@ -510,7 +652,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Cover(it.recent?.uri ?: it.uri, it.name, Modifier.width(112.dp).height(63.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(status(it), color = dim, fontSize = 13.sp)
                         }
                         if (it.recent != null && scanned.none { s -> s.first == it.uri }) TextButton(onClick = { store.forget(it.uri); recents = store.recents() }) { Text("Remove") }
@@ -603,7 +745,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             Spacer(Modifier.height(12.dp))
             Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
-            Text("Every .iso in these folders (and their subfolders) shows up in the library.", color = dim, fontSize = 13.sp)
+            Text("Every .iso and video file in these folders (and their subfolders) shows up in the library.", color = dim, fontSize = 13.sp)
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
             folders.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -633,6 +775,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Pinch with both hands and pull apart: resize (experimental)",
                     "When locked, pinch and hold on the picture until the ring fills to unlock").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
+            Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Decoder", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -710,14 +853,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 Box {
                                     IconBtn(Ic.audio, "Audio track") { audioMenu = true }
                                     DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
-                                        t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; audioIdx = i; Native.setAudioTrack(engine, i) }) }
+                                        t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; pbAudio(i) }) }
                                     }
                                 }
                                 Box {
                                     IconBtn(Ic.subs, "Subtitles", role = if (subIdx >= 0) ON else NORMAL) { subMenu = true }
                                     DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
-                                        DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; subIdx = -1; Native.setSubTrack(engine, -1) })
-                                        t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; subIdx = i; Native.setSubTrack(engine, i) }) }
+                                        DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1) })
+                                        t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
                                     }
                                 }
                                 IconBtn(Ic.screen, "Screen settings", role = if (drawerOpen) ON else NORMAL) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
@@ -798,14 +941,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Box {
                             Word(t.audio.getOrNull(audioIdx)?.lang?.uppercase()?.ifBlank { "AUDIO" } ?: "AUDIO") { audioMenu = true }
                             DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
-                                t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; audioIdx = i; Native.setAudioTrack(engine, i) }) }
+                                t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; pbAudio(i) }) }
                             }
                         }
                         Box {
                             Word(if (subIdx >= 0) "SUBS " + (t.subs.getOrNull(subIdx)?.lang?.uppercase() ?: "") else "SUBS OFF") { subMenu = true }
                             DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
-                                DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; subIdx = -1; Native.setSubTrack(engine, -1) })
-                                t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; subIdx = i; Native.setSubTrack(engine, i) }) }
+                                DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1) })
+                                t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
                             }
                         }
                         Word("SCREEN", if (drawerOpen) Color.White else Color(0xFFAAB3C0)) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
@@ -817,11 +960,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     @Composable
-    private fun Adjust(label: String, value: Float, range: ClosedFloatingPointRange<Float>, text: String, relayout: Boolean = false, set: (Float) -> Settings) {
+    private fun Adjust(label: String, value: Float, def: Float, range: ClosedFloatingPointRange<Float>, text: String, relayout: Boolean = false, set: (Float) -> Settings) {
+        fun settle() { if (relayout && playingTitle != null) xr.placeControls(controlsShown, drawerOpen) }
+        val moved = kotlin.math.abs(value - def) > 0.001f
         Column {
-            Row { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = Color(0xFFC5CCD8)); Text(text, fontSize = 13.sp, color = dim) }
-            Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = { applySettings(set(it), relayout) }, valueRange = range, modifier = Modifier.height(34.dp),
-                onValueChangeFinished = { if (relayout && playingTitle != null) xr.placeControls(controlsShown, drawerOpen) })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
+                Text(text, fontSize = 13.sp, color = dim)
+                Text("↺", Modifier.padding(start = 8.dp).clickable(enabled = moved) { applySettings(set(def), relayout); settle() }.padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 16.sp, color = if (moved) skin.fill else dim.copy(alpha = 0.3f))
+            }
+            Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = { applySettings(set(it), relayout) }, valueRange = range, modifier = Modifier.height(34.dp), onValueChangeFinished = { settle() })
         }
     }
 
@@ -838,28 +987,38 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
                 Spacer(Modifier.height(8.dp))
                 Text("Screen", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Adjust("Size", s.width, 1f..8f, "%.1f m".format(s.width), true) { s.copy(width = it) }
-                Adjust("Distance", s.distance, 1.2f..12f, "%.1f m".format(s.distance), true) { s.copy(distance = it) }
-                Adjust("Height", s.height, -1.5f..2.5f, "%+.1f m".format(s.height), true) { s.copy(height = it) }
-                Adjust("Curve", s.curve, 0f..1f, if (s.curve < 0.02f) "Flat" else "%d%%".format((s.curve * 100).toInt()), true) { s.copy(curve = if (it < 0.03f) 0f else it) }
+                Adjust("Size", s.width, Settings().width, 1f..8f, "%.1f m".format(s.width), true) { s.copy(width = it) }
+                Adjust("Distance", s.distance, Settings().distance, 1.2f..12f, "%.1f m".format(s.distance), true) { s.copy(distance = it) }
+                Adjust("Height", s.height, Settings().height, -1.5f..2.5f, "%+.1f m".format(s.height), true) { s.copy(height = it) }
+                Adjust("Curve", s.curve, Settings().curve, 0f..1f, if (s.curve < 0.02f) "Flat" else "%d%%".format((s.curve * 100).toInt()), true) { s.copy(curve = if (it < 0.03f) 0f else it) }
                 Spacer(Modifier.height(8.dp))
+                if (fileMode) {
+                    Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Text(fileInfo, fontSize = 12.sp, color = dim)
+                    layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
+                    Text("Shape", fontSize = 13.sp, color = skin.text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Auto", "16:9", "1.85", "2.39", "4:3").forEachIndexed { v, n -> Pill(n, fileAspect == v) { fileAspect = v; applyFileLayout() } } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes (MV-HEVC)", s.swapEyes) { applySettings(s.copy(swapEyes = !s.swapEyes)); applyFileLayout() } }
+                    Adjust("Dim the room", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                } else {
                 Text("Picture", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Pill("3D", s.mode == 0 && !s.swapEyes) { applySettings(s.copy(mode = 0, swapEyes = false)) }
                     Pill("Swap eyes", s.mode == 0 && s.swapEyes) { applySettings(s.copy(mode = 0, swapEyes = true)) }
                     Pill("2D", s.mode == 1) { applySettings(s.copy(mode = 1)) }
                 }
-                Adjust("Brightness", s.brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
-                Adjust("dim the room", s.roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
-                Adjust("3D depth shift", s.convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
-                Adjust("Zoom", s.zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
+                Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
+                Adjust("dim the room", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                Adjust("3D depth shift", s.convergence, Settings().convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
+                Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
                 Spacer(Modifier.height(8.dp))
                 Text("Subtitles", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Adjust("Depth", s.subDepth, -1f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
-                Adjust("Size", s.subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
-                Adjust("Position", s.subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
+                Adjust("Depth", s.subDepth, Settings().subDepth, -1f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
+                Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
+                Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Pill("Reset") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift), true) }
+                    Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift), true) }
                     Pill("Stats", s.showStats) { applySettings(s.copy(showStats = !s.showStats)) }
                 }
                 if (s.showStats && stats.isNotBlank()) StatsBlock()

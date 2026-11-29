@@ -63,6 +63,7 @@ data class Settings(
 
 class Store(private val ctx: Context) {
     /** Where a disc's cover picture is cached, keyed by the file it came from. */
+    fun isVideo(name: String) = listOf(".mkv", ".mp4", ".m4v", ".mov", ".webm").any { name.endsWith(it, true) }
     fun coverFile(uri: String): java.io.File = java.io.File(java.io.File(ctx.filesDir, "covers").apply { mkdirs() }, Integer.toHexString(uri.hashCode()) + ".jpg")
 
     private val p = ctx.getSharedPreferences("depthplay", Context.MODE_PRIVATE)
