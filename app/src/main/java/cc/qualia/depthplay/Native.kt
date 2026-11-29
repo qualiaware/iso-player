@@ -23,5 +23,6 @@ object Native {
     external fun setDecoderThreads(h: Long, n: Int)
     external fun setRenderParams(h: Long, mode: Int, swap: Boolean, brightness: Float, convergence: Float,
                                  subDepth: Float, subScale: Float, subShiftY: Float, zoom: Float)
+    external fun setCursor(h: Long, x: Float, y: Float, on: Boolean)
     external fun stats(h: Long): String
 }

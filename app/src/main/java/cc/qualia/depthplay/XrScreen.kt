@@ -45,6 +45,8 @@ interface ScreenEvents {
     /** The viewer dragged or resized the screen; null fields are unchanged. */
     fun onPlaced(distance: Float?, width: Float?, final: Boolean)
     fun onUnlocked()
+    /** Pointer position on the picture, 0..1 across and down; on=false when it leaves. */
+    fun onCursor(u: Float, v: Float, on: Boolean)
 }
 
 /**
@@ -136,8 +138,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun upDir(): Vector3 = facing() * Vector3(0f, 1f, 0f)
     private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
 
-    private fun kindFor(st: Settings) = if (st.curve == 0) 0 else if (st.smoothCurve) 2 else 1
-    private fun radiusFor(st: Settings) = st.distance * when (st.curve) { 1 -> 2.2f; 2 -> 1.4f; else -> 1.0f }
+    private var meshOk = true
+    private fun kindFor(st: Settings) = if (st.curve < 0.02f) 0 else if (meshOk) 2 else 1
+    // Curve is the angle the picture wraps through, up to about 100 degrees at full.
+    private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
     /** True when the next layout has to replace the surfaces (flat, strips and mesh are different builds). */
     fun needsRebuild(st: Settings): Boolean = root == null || builtKind != kindFor(st)
@@ -185,7 +189,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { root?.parent = s.scene.activitySpace } catch (t: Throwable) { note("parent: $t") }
             var shapes: List<SurfaceEntity.Shape>? = null
             if (kind == 2) {
-                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st.meshVariant)) } catch (t: Throwable) { note("mesh: $t"); kind = 1 }
+                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), 3)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
             }
             val k = when (kind) { 0 -> 1; 2 -> 1; else -> FACETS }
             facets = (0 until k).map { i ->
@@ -203,7 +207,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         val k = facets.size
         when (builtKind) {
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
-            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
+            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), 3) } catch (t: Throwable) { note("mesh: $t") }
             else -> {
                 val radius = radiusFor(st)
                 val step = (w / radius) / k
@@ -252,9 +256,42 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         return ((hit - c).dot(right) / st.width + 0.5f) to hit
     }
 
+    // Where a ray lands on the picture as (u, v) in 0..1, following the curve when there is one. Null when it misses.
+    private fun hitUV(origin: Vector3, dir: Vector3, st: Settings): Pair<Float, Float>? {
+        val q = facing(); val c = centre(st)
+        val right = q * Vector3(1f, 0f, 0f); val up = q * Vector3(0f, 1f, 0f); val n = q * Vector3(0f, 0f, 1f)
+        val o = origin - c
+        val ox = o.dot(right); val oy = o.dot(up); val oz = o.dot(n)
+        val dx = dir.dot(right); val dy = dir.dot(up); val dz = dir.dot(n)
+        val w = st.width; val h = w * 9f / 16f
+        val u: Float; val y: Float
+        if (st.curve < 0.02f || builtKind == 0) {
+            if (kotlin.math.abs(dz) < 1e-4f) return null
+            val t = -oz / dz; if (t <= 0f) return null
+            u = (ox + t * dx) / w + 0.5f; y = oy + t * dy
+        } else {
+            val r = radiusFor(st)
+            val a = dx * dx + dz * dz; val b = 2f * (ox * dx + (oz - r) * dz); val cc = ox * ox + (oz - r) * (oz - r) - r * r
+            val disc = b * b - 4f * a * cc
+            if (a < 1e-6f || disc < 0f) return null
+            val t = (-b + kotlin.math.sqrt(disc)) / (2f * a); if (t <= 0f) return null
+            val x = ox + t * dx; val z = oz + t * dz
+            u = kotlin.math.atan2(x, r - z) / (w / r) + 0.5f; y = oy + t * dy
+        }
+        val v = 0.5f - y / h
+        return if (u in 0f..1f && v in 0f..1f) u to v else null
+    }
+
     private fun onInput(ev: InputEvent) {
         val st = events.settings()
         val key: Any = ev.pointerType
+        // The system pointer isn't drawn on the picture, so the app draws its own there.
+        when (ev.action) {
+            InputEvent.Action.HOVER_ENTER, InputEvent.Action.HOVER_MOVE, InputEvent.Action.MOVE, InputEvent.Action.DOWN ->
+                hitUV(ev.origin, ev.direction, st).let { if (it != null && ptrs.values.none { p -> p.dragging }) events.onCursor(it.first, it.second, true) else events.onCursor(0f, 0f, false) }
+            InputEvent.Action.HOVER_EXIT, InputEvent.Action.CANCEL -> events.onCursor(0f, 0f, false)
+            else -> { }
+        }
         when (ev.action) {
             InputEvent.Action.DOWN -> {
                 ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)

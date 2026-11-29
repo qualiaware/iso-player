@@ -46,7 +46,7 @@ data class Settings(
     val width: Float = 3.2f,         // metres
     val distance: Float = 3.5f,      // metres
     val height: Float = 0f,          // metres above eye line
-    val curve: Int = 0,              // 0 flat, 1 gentle, 2 medium, 3 deep
+    val curve: Float = 0f,           // 0 flat .. 1 fully wrapped
     val subDepth: Float = 0.4f,      // percent of width
     val subScale: Float = 1f,
     val subShift: Float = 0f,        // percent of height
@@ -74,7 +74,7 @@ class Store(private val ctx: Context) {
             Settings(o.optInt("mode", d.mode), o.optBoolean("swap", d.swapEyes), o.optDouble("bright", 1.0).toFloat(),
                 o.optDouble("dim", 0.0).toFloat(), o.optDouble("conv", 0.0).toFloat(), o.optDouble("zoom", 1.0).toFloat(),
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
-                o.optDouble("height", 0.0).toFloat(), o.optInt("curve", 0), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
+                o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
                 o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("meshVariant", 0))
         } catch (e: Exception) { Settings() }
@@ -83,7 +83,7 @@ class Store(private val ctx: Context) {
     fun saveSettings(s: Settings) {
         val o = JSONObject().put("mode", s.mode).put("swap", s.swapEyes).put("bright", s.brightness.toDouble()).put("dim", s.roomDim.toDouble())
             .put("conv", s.convergence.toDouble()).put("zoom", s.zoom.toDouble()).put("width", s.width.toDouble()).put("dist", s.distance.toDouble())
-            .put("height", s.height.toDouble()).put("curve", s.curve).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
+            .put("height", s.height.toDouble()).put("curveAmt", s.curve.toDouble()).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
             .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("meshVariant", s.meshVariant)
         p.edit().putString("settings", o.toString()).apply()

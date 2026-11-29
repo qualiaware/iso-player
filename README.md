@@ -75,6 +75,8 @@ build/host/mvctest some-disc.iso 200
 - [libbluray](https://code.videolan.org/videolan/libbluray) and [libudfread](https://code.videolan.org/videolan/libudfread), LGPL-2.1+
 - [FFmpeg](https://ffmpeg.org), LGPL-2.1+ as configured here (audio decoders and PGS subtitles only)
 
+Fonts: [VT323](https://fonts.google.com/specimen/VT323) and [Silkscreen](https://fonts.google.com/specimen/Silkscreen), both under the SIL Open Font License.
+
 ## Fine print
 
 This is for playing discs you own. It only reads unencrypted images, it has no decryption code of any kind, and it never will. I don't condone piracy and I'm not going to help anyone with it.

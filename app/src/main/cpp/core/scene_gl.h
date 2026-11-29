@@ -14,7 +14,9 @@ struct RenderParams {
     float subDepth = 0.004f;   // fraction of width; + brings subtitles toward the viewer
     float subScale = 1.0f;
     float subShiftY = 0.0f;    // fraction of height, + moves subtitles up
-    float zoom = 1.0f;         // 1 = whole picture; >1 crops (e.g. to fill with 2.39:1 films)
+    float zoom = 1.0f;
+    bool cursor = false;       // pointer drawn into the picture, at screen depth
+    float curX = 0.5f, curY = 0.5f;   // 0..1 across and down the picture         // 1 = whole picture; >1 crops (e.g. to fill with 2.39:1 films)
 };
 
 class SceneGl {
@@ -29,6 +31,7 @@ public:
 private:
     GLuint pYuv_ = 0, pRgba_ = 0, pBlit_ = 0, vbo_ = 0, fbo_ = 0, scene_ = 0;
     GLuint yuv_[2][3] = {};
+    GLuint ringTex_ = 0;
     int texW_ = 0, texH_ = 0; bool texStereo_ = false;
     std::vector<GLuint> subTex_;
     std::shared_ptr<SubPicture> subShown_;

@@ -28,11 +28,18 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Themes carry over to the menus (with a switch to turn that off), plus Black glass and Glass taskbar
 - Hover labels on the icon buttons, theme picker in the screen drawer, an actual gear for settings
 
+## Done in 0.7.3 and 0.7.4
+
+- Screen settings drawer is its own panel, angled toward you
+- Smooth curved screen with a curve slider
+- A pointer on the picture
+- Themes rebuilt so each one has its own shapes, textures, fonts and seek bar
+
 ## Next
 
 - **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong. Anaglyph (red/cyan) too, as an input format.
 - **3D VR180.**
-- **A properly smooth curved screen.** The default curve is built from flat strips and you can tell. There's an experimental smooth one behind a switch.
+- **HUD mode.** The screen smoothly follows your view and you can pinch it to wherever you want it in your field of view. Gestures only in that mode, with the same lock and pinch-and-hold unlock.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.

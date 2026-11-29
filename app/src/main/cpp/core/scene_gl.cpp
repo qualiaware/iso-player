@@ -1,5 +1,6 @@
 #include "scene_gl.h"
 #include <cstdio>
+#include <cmath>
 
 
 static const char* kVS = R"(#version 300 es
@@ -91,6 +92,17 @@ void SceneGl::init() {
     for (auto& v : yuv_) for (auto& t : v) t = tex();
     scene_ = tex();
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kEyeW * 2, kEyeH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    {   // pointer: a white ring with a dark edge and a centre dot, premultiplied
+        const int N = 64; std::vector<uint8_t> px(N * N * 4, 0);
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+            float dx = x + 0.5f - N / 2, dy = y + 0.5f - N / 2, r = sqrtf(dx * dx + dy * dy);
+            float white = (r > 17 && r < 23) || r < 3.5f ? 1.f : 0.f, dark = (r >= 23 && r < 26) || (r > 14.5f && r <= 17) || (r >= 3.5f && r < 5.5f) ? 0.75f : 0.f;
+            uint8_t* p = &px[(y * N + x) * 4];
+            p[0] = p[1] = p[2] = (uint8_t)(white * 255); p[3] = (uint8_t)((white > 0 ? 1.f : dark) * 255);
+        }
+        ringTex_ = tex();
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    }
     glGenFramebuffers(1, &fbo_);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scene_, 0);
@@ -166,6 +178,19 @@ void SceneGl::compose(const std::shared_ptr<VideoFrame>& f, const std::shared_pt
                 glUniform4f(glGetUniformLocation(pRgba_, "uRect"), cx - w / 2 + disp, cy - h / 2, w, h);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             }
+            glDisable(GL_BLEND);
+        }
+        if (P.cursor) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(pRgba_);
+            glUniform1f(glGetUniformLocation(pRgba_, "uBright"), 1.0f);
+            glUniform4f(glGetUniformLocation(pRgba_, "uUv"), 0, 1, 1, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, ringTex_);
+            float w = 0.05f, h = w * 16.0f / 9.0f;
+            glUniform4f(glGetUniformLocation(pRgba_, "uRect"), P.curX * 2 - 1 - w / 2, 1 - P.curY * 2 - h / 2, w, h);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glDisable(GL_BLEND);
         }
     }

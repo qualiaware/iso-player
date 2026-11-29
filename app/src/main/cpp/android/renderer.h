@@ -17,7 +17,8 @@ public:
     void setWindows(std::vector<ANativeWindow*> wins);   // takes ownership of the references
     // Diagnostics, readable from any thread.
     std::atomic<int> dSurfaces{0}, dCreateFail{0}, dCreateErr{0}, dSwapOk{0}, dSwapFail{0}, dSwapErr{0}, dW{0}, dH{0}, dCtx{0};
-    void setParams(const RenderParams& p) { std::lock_guard<std::mutex> l(m_); params_ = p; dirty_ = true; }
+    void setParams(const RenderParams& p) { std::lock_guard<std::mutex> l(m_); bool c = params_.cursor; float x = params_.curX, y = params_.curY; params_ = p; params_.cursor = c; params_.curX = x; params_.curY = y; dirty_ = true; }
+    void setCursor(float x, float y, bool on) { std::lock_guard<std::mutex> l(m_); if (!on && !params_.cursor) return; params_.cursor = on; params_.curX = x; params_.curY = y; dirty_ = true; }
 
 private:
     void loop();
