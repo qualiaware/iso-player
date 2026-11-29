@@ -145,7 +145,9 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun floats(n: Int) = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
     // One smooth curved sheet. Texture coordinates address the whole side-by-side picture: left eye uses the left half.
-    private fun curvedMesh(w: Float, h: Float, radius: Float): SurfaceEntity.Shape {
+    // variant bit 0: texture coordinates are per eye (0..1) instead of across the whole side-by-side picture.
+    // variant bit 1: v runs bottom-up. Which one the system expects isn't documented, so all four can be tried.
+    private fun curvedMesh(w: Float, h: Float, radius: Float, variant: Int): SurfaceEntity.Shape {
         val cols = 48
         val theta = w / radius
         fun eye(u0: Float): SurfaceEntity.Shape.TriangleMesh {
@@ -155,7 +157,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 val s = i / cols.toFloat(); val phi = (s - 0.5f) * theta
                 for (row in 0..1) {
                     pos.put(radius * sin(phi)); pos.put(if (row == 0) h / 2f else -h / 2f); pos.put(radius - radius * cos(phi))
-                    uv.put(u0 + 0.5f * s); uv.put(row.toFloat())
+                    uv.put(if (variant and 1 != 0) s else u0 + 0.5f * s); uv.put(if (variant and 2 != 0) 1f - row else row.toFloat())
                 }
             }
             for (i in 0 until cols) {
@@ -183,7 +185,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { root?.parent = s.scene.activitySpace } catch (t: Throwable) { note("parent: $t") }
             var shapes: List<SurfaceEntity.Shape>? = null
             if (kind == 2) {
-                try { shapes = listOf(curvedMesh(w, h, radiusFor(st))) } catch (t: Throwable) { note("mesh: $t"); kind = 1 }
+                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st.meshVariant)) } catch (t: Throwable) { note("mesh: $t"); kind = 1 }
             }
             val k = when (kind) { 0 -> 1; 2 -> 1; else -> FACETS }
             facets = (0 until k).map { i ->
@@ -201,7 +203,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         val k = facets.size
         when (builtKind) {
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
-            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st)) } catch (t: Throwable) { note("mesh: $t") }
+            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
             else -> {
                 val radius = radiusFor(st)
                 val step = (w / radius) / k
@@ -360,8 +362,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     // ------------------------------------------------------------------ the control bar (the app's own window)
 
+    private var mPerPx = 0f
+
+    /** Hides the bar at once, used while the screen is being dragged. */
+    fun fadeControls() { try { session?.scene?.mainPanelEntity?.setAlpha(0f) } catch (t: Throwable) { } }
+
     /**
-     * shown: bar visible under the screen. drawer: the settings column is open, which makes the window wider and taller.
+     * The bar hangs just under the picture and is sized with it, so the two always travel together.
+     * drawer: the settings column is open; the window then grows to the right and downward, away from the picture.
      * Hidden means invisible and parked behind the picture, so nothing is left floating in view.
      */
     fun placeControls(shown: Boolean, drawer: Boolean) {
@@ -374,20 +382,22 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 panel.setPose(Pose(centre(st) + forward * 0.6f, facing()))
                 return
             }
-            panel.setAlpha(1f)
-            val oldPx = panel.sizeInPixels; val oldM = panel.size
-            val mPerPx = if (oldPx.width > 0) oldM.width / oldPx.width else 0.0007f
+            if (mPerPx == 0f) { val px = panel.sizeInPixels; mPerPx = if (px.width > 0) panel.size.width / px.width else 0.0007f }
             val wPx = if (drawer) BAR_W + DRAWER_W else BAR_W
             val hPx = if (drawer) DRAWER_H else BAR_H
-            if (oldPx.width != wPx || oldPx.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
-            if (haveAnchor) {
-                val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -30f)
-                // Keep the bar itself where it was: the window grows to the right and upward when the drawer opens.
-                val shiftRight = (wPx - BAR_W) / 2f * mPerPx
-                val shiftUp = (hPx - BAR_H) / 2f * mPerPx
-                val pos = head + forward * 0.95f + upDir() * -0.62f + (q * Vector3(1f, 0f, 0f)) * shiftRight + (q * Vector3(0f, 1f, 0f)) * shiftUp
-                panel.setPose(Pose(pos, q))
-            }
+            val cur = panel.sizeInPixels
+            if (cur.width != wPx || cur.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
+            if (!haveAnchor) recenter()
+            val barW = (st.width * 0.62f).coerceIn(0.9f, 3.4f)                 // metres across for the bar itself
+            val scale = barW / (BAR_W * mPerPx)
+            try { panel.setScale(scale) } catch (t: Throwable) { note("scale: $t") }
+            val u = scale * mPerPx                                             // metres per pixel as shown
+            val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -12f)
+            val h = st.width * 9f / 16f
+            val barCentre = centre(st) - upDir() * (h / 2f + 0.02f * st.width + BAR_H * u / 2f) - forward * 0.08f
+            val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) - (q * Vector3(0f, 1f, 0f)) * ((hPx - BAR_H) / 2f * u)
+            panel.setPose(Pose(pos, q))
+            panel.setAlpha(1f)
         } catch (t: Throwable) { note("controls: $t") }
     }
 
@@ -396,6 +406,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try {
             val panel = s.scene.mainPanelEntity
             panel.setAlpha(1f)
+            try { panel.setScale(1f) } catch (t: Throwable) { }
             panel.sizeInPixels = IntSize2d(1700, 1000)
             s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
         } catch (t: Throwable) { }
@@ -430,7 +441,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     companion object {
         const val TAG = "isoplayer"
-        const val FACETS = 8
+        const val FACETS = 6
         const val DOUBLE_MS = 300L
         const val HOLD_MS = 1500L
         const val BAR_W = 1760; const val BAR_H = 330

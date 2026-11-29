@@ -22,13 +22,20 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Folder scanning, gallery by default, details button, back to the library when a movie closes
 - Five retro control themes
 
+## Done in 0.7.2
+
+- Controls hang right under the screen and move with it
+- Themes carry over to the menus (with a switch to turn that off), plus Black glass and Glass taskbar
+- Hover labels on the icon buttons, theme picker in the screen drawer, an actual gear for settings
+
 ## Next
 
 - **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong.
 - **3D VR180.**
 - **A properly smooth curved screen.** The default curve is built from flat strips and you can tell. There's an experimental smooth one behind a switch.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
-- More retro skins for the controls.
+- More retro skins for the controls, with proper bevels and textures.
+- Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.
 
 ## Later
 

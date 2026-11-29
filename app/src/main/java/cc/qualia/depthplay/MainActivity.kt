@@ -14,6 +14,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -44,7 +46,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.7.1"
+private const val VERSION = "0.7.2"
 
 private val Ink = Color(0xFF0D1014)
 private val Card = Color(0xFF12161D)
@@ -55,7 +57,7 @@ private val Dim = Color(0xFF9AA7B4)
 
 /** Colours and shapes for one look of the control bar. */
 private data class Skin(val name: String, val panel: Color, val border: Color, val radius: Dp, val btn: Color, val btnBorder: Color, val fg: Color,
-                        val btnRadius: Dp, val accent: Color, val accentFg: Color, val text: Color, val fill: Color, val mono: Boolean, val title: Color?)
+                        val btnRadius: Dp, val accent: Color, val accentFg: Color, val text: Color, val fill: Color, val mono: Boolean, val title: Color?, val orb: Boolean = false)
 private val Skins = listOf(
     Skin("Console strip", Card, Line, 36.dp, Chip, Color.Transparent, Color(0xFFE9EDF3), 50.dp, Accent, Ink, Color(0xFFC5CCD8), Accent, false, null),
     Skin("95 Charcoal", Color(0xFF2B2C30), Color(0xFF55575E), 0.dp, Color(0xFF2B2C30), Color(0xFF55575E), Color(0xFFD7D9DE), 0.dp, Color(0xFF44464D), Color.White, Color(0xFFC9CCD3), Color(0xFF7F8794), false, Color(0xFF1B2238)),
@@ -63,7 +65,11 @@ private val Skins = listOf(
     Skin("Vista Smoke", Color(0xE6141C22), Color(0x40FFFFFF), 12.dp, Color(0x1AFFFFFF), Color(0x24FFFFFF), Color(0xFFDFE7EE), 6.dp, Color(0xFF2F5F76), Color.White, Color(0xFFB7C6D1), Color(0xFF6FAEC6), false, null),
     Skin("Terminal", Color.Black, Color(0xFF2F7A45), 0.dp, Color.Black, Color(0xFF2F7A45), Color(0xFF58C777), 0.dp, Color(0xFF0C2414), Color(0xFF7FE39A), Color(0xFF58C777), Color(0xFF58C777), true, null),
     Skin("Mini player", Color(0xFF1F2127), Color(0xFF4A4D57), 2.dp, Color(0xFF2F3138), Color(0xFF5A5D68), Color(0xFFC8CCD6), 2.dp, Color(0xFF3A3D46), Color.White, Color(0xFF8FB8A6), Color(0xFF6F9A88), true, null),
+    Skin("Black glass", Color(0xFF121416), Color(0xFF32373C), 14.dp, Color(0x17FFFFFF), Color(0x1FFFFFFF), Color(0xFFD5DDE4), 6.dp, Color(0xFF2B6176), Color.White, Color(0xFF9FB0BB), Color(0xFF6FB6CF), false, null, orb = true),
+    Skin("Glass taskbar", Color(0xE6182A33), Color(0x47BEE1F0), 8.dp, Color(0x22FFFFFF), Color(0x29FFFFFF), Color(0xFFE3EDF2), 4.dp, Color(0x33FFFFFF), Color.White, Color(0xFFC4D3DB), Color(0xFF6CBF5E), false, null),
 )
+private val TimelineSkin = Skin("Timeline", Color(0xFF050607), Color(0xFF2A2E35), 12.dp, Color(0xFF14171B), Color(0xFF2A2E35), Color(0xFFE9EDF3), 6.dp, Color(0xFFE9EDF3), Color.Black, Color(0xFFAAB3C0), Color(0xFFE9EDF3), true, null)
+private fun skinFor(style: Int): Skin = when (style) { 0 -> Skins[0]; 1 -> TimelineSkin; else -> Skins.getOrElse(style - 1) { Skins[0] } }
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
 
@@ -98,6 +104,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var diag by mutableStateOf("")
     private var recents by mutableStateOf(listOf<Store.Recent>())
     private var escalated = false
+    private val playerSkin: Skin get() = skinFor(settings.barStyle)
+    private val menuSkin: Skin get() = if (settings.themeMenus) skinFor(settings.barStyle) else Skins[0]
+    private val skin: Skin get() = if (playingTitle != null) playerSkin else menuSkin
+    private val dim: Color get() = if (skin === Skins[0]) Dim else skin.text.copy(alpha = 0.8f)
     private var followJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,7 +124,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setBackgroundDrawable(ColorDrawable(0))      // the player bar and its drawer are separate shapes on a clear window
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Accent, surface = Card, background = Ink)) { Root() }
+            val k = skin
+            MaterialTheme(colorScheme = darkColorScheme(primary = k.fill, onPrimary = Color.Black, surface = k.panel, onSurface = k.fg, background = k.panel, onBackground = k.fg, secondaryContainer = k.btn, onSecondaryContainer = k.fg)) { Root() }
         }
         intent?.data?.let { openUri(it, null, true) }
     }
@@ -154,6 +165,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (distance != null) n = n.copy(distance = distance, height = 0f)
         if (width != null) n = n.copy(width = width)
         if (n != settings) { settings = n; xr.layout(n) }
+        if (!final && controlsShown) xr.fadeControls()
         if (final) { store.saveSettings(settings); xr.placeControls(controlsShown, drawerOpen) }
     }
 
@@ -383,24 +395,43 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             PlayerUi(t)
         } else {
-            Surface(Modifier.fillMaxSize(), color = Ink, shape = RoundedCornerShape(28.dp)) {
-                if (page == "settings") SettingsPage() else if (disc != null) DiscPage(disc!!) else Library()
+            val k = menuSkin; val plain = k === Skins[0]
+            Surface(Modifier.fillMaxSize(), color = if (plain) Ink else k.panel.copy(alpha = 1f), shape = RoundedCornerShape(if (plain) 28.dp else k.radius),
+                border = if (plain) null else androidx.compose.foundation.BorderStroke(1.dp, k.border)) {
+                Column {
+                    if (k.title != null) Row(Modifier.fillMaxWidth().background(k.title).padding(horizontal = 14.dp, vertical = 4.dp)) {
+                        Text("ISO Player", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = k.text); Spacer(Modifier.weight(1f)); Text("_  □  ×", fontSize = 13.sp, color = k.text)
+                    }
+                    ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = if (k.mono) androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default, color = k.fg)) {
+                        Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (disc != null) DiscPage(disc!!) else Library() }
+                    }
+                }
             }
         }
     }
 
     @Composable
-    private fun IconBtn(icon: ImageVector, label: String, size: Dp = 52.dp, bg: Color = Chip, fg: Color = Color(0xFFE9EDF3),
-                        shape: androidx.compose.ui.graphics.Shape = CircleShape, border: Color = Color.Transparent, onClick: () -> Unit) {
-        Surface(onClick = onClick, shape = shape, color = bg, border = if (border.alpha > 0f) androidx.compose.foundation.BorderStroke(1.dp, border) else null, modifier = Modifier.size(size)) {
-            Box(contentAlignment = Alignment.Center) { Icon(icon, label, tint = fg, modifier = Modifier.size(size * 0.46f)) }
+    private fun IconBtn(icon: ImageVector, label: String, size: Dp = 52.dp, bg: Color = skin.btn, fg: Color = skin.fg,
+                        shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(skin.btnRadius), border: Color = skin.btnBorder, below: Boolean = false, onClick: () -> Unit) {
+        val src = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        val hovered by src.collectIsHoveredAsState()
+        var tip by remember { mutableStateOf(false) }
+        LaunchedEffect(hovered) { tip = false; if (hovered) { delay(500); tip = true } }
+        Box(contentAlignment = Alignment.Center) {
+            Surface(onClick = onClick, shape = shape, color = bg, interactionSource = src, border = if (border.alpha > 0f) androidx.compose.foundation.BorderStroke(1.dp, border) else null, modifier = Modifier.size(size)) {
+                Box(contentAlignment = Alignment.Center) { Icon(icon, label, tint = fg, modifier = Modifier.size(size * 0.46f)) }
+            }
+            // a small name tag after hovering for a moment; drawn outside the button without moving anything
+            if (tip) Text(label, Modifier.wrapContentSize(unbounded = true).offset(y = (size / 2 + 14.dp) * (if (below) 1 else -1)).zIndex(5f)
+                .background(Color(0xF0000000), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp), fontSize = 12.sp, color = Color.White, maxLines = 1, softWrap = false)
         }
     }
 
     @Composable
     private fun Pill(text: String, selected: Boolean = false, onClick: () -> Unit) {
-        Surface(onClick = onClick, shape = RoundedCornerShape(50), color = if (selected) Accent else Chip) {
-            Text(text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp), fontSize = 14.sp, color = if (selected) Ink else Color(0xFFE9EDF3), maxLines = 1)
+        val k = skin
+        Surface(onClick = onClick, shape = RoundedCornerShape(k.btnRadius), color = if (selected) k.fill else k.btn, border = if (k.btnBorder.alpha > 0f) androidx.compose.foundation.BorderStroke(1.dp, k.btnBorder) else null) {
+            Text(text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp), fontSize = 14.sp, color = if (selected) Color.Black else k.fg, maxLines = 1)
         }
     }
 
@@ -411,7 +442,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("ISO Player", fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                Text("MVC 3D .iso Player", color = Dim, fontSize = 15.sp)
+                Text("MVC 3D .iso Player", color = dim, fontSize = 15.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), content = trailing)
         }
@@ -436,16 +467,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Header {
-                IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view") { applySettings(settings.copy(gallery = !settings.gallery)) }
-                IconBtn(Ic.folder, "Add a folder to scan") { folderPicker.launch(null) }
-                IconBtn(Ic.gear, "Settings") { page = "settings" }
+                IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
+                IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
+                IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
                 Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open ISO") }
             }
             if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
             Spacer(Modifier.height(22.dp))
-            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso in it shows up here, or open a single file.", color = Dim)
+            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso in it shows up here, or open a single file.", color = dim)
             else if (settings.gallery) {
                 all.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -457,7 +488,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text(status(it), color = Dim, fontSize = 12.sp)
+                                Text(status(it), color = dim, fontSize = 12.sp)
                             }
                         }
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -470,7 +501,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(it.name.removeSuffix(".iso"), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(status(it), color = Dim, fontSize = 13.sp)
+                            Text(status(it), color = dim, fontSize = 13.sp)
                         }
                         if (it.recent != null && scanned.none { s -> s.first == it.uri }) TextButton(onClick = { store.forget(it.uri); recents = store.recents() }) { Text("Remove") }
                         IconBtn(Ic.info, "Details", 44.dp) { details(it) }
@@ -497,19 +528,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val shorts = others.filter { it.durationMs < 120_000 }
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(Ic.back, "Back to library") { closeDisc() }
+                IconBtn(Ic.back, "Back to library", below = true) { closeDisc() }
                 Spacer(Modifier.width(14.dp))
                 Text(discName, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             message?.let { Spacer(Modifier.height(10.dp)); Text(it, color = Color(0xFFFF8A80)) }
             Spacer(Modifier.height(18.dp))
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Card).padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(skin.radius.coerceAtMost(18.dp))).background(if (skin === Skins[0]) Card else skin.btn).padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                 Cover(discUri.toString(), discName, Modifier.width(240.dp).height(135.dp))
                 Spacer(Modifier.width(20.dp))
                 Column(Modifier.weight(1f)) {
                     Text("Main feature", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                    Text("${fmtTime(main.durationMs)} · ${if (main.is3D) "3D" else "2D"} · ${main.chaptersMs.size} chapters", color = Dim)
-                    Text("${main.audio.size} audio tracks · ${main.subs.size} subtitle tracks", color = Dim, fontSize = 13.sp)
+                    Text("${fmtTime(main.durationMs)} · ${if (main.is3D) "3D" else "2D"} · ${main.chaptersMs.size} chapters", color = dim)
+                    Text("${main.audio.size} audio tracks · ${main.subs.size} subtitle tracks", color = dim, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         val r = resumeInfo?.takeIf { it.title == main.index }
@@ -522,19 +553,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (extras.isNotEmpty() || shorts.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.clickable { showOthers = !showOthers }.padding(vertical = 8.dp)) {
-                    Text((if (showOthers) "Hide" else "Show") + " everything else on this disc (${extras.size + shorts.size})", color = Accent)
+                    Text((if (showOthers) "Hide" else "Show") + " everything else on this disc (${extras.size + shorts.size})", color = skin.fill)
                 }
                 if (showOthers) {
                     @Composable fun Item(t: Title) {
                         Row(Modifier.fillMaxWidth().clickable { startTitle(t, 0, 0, -1) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Ic.play, null, tint = Dim, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(12.dp))
+                            Icon(Ic.play, null, tint = dim, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(12.dp))
                             Text(fmtTime(t.durationMs), Modifier.width(90.dp))
-                            Text(listOf(if (t.is3D) "3D" else "2D", "${t.chaptersMs.size} ch", "${t.audio.size} audio", "playlist %05d".format(t.playlist)).joinToString(" · "), color = Dim, fontSize = 13.sp)
+                            Text(listOf(if (t.is3D) "3D" else "2D", "${t.chaptersMs.size} ch", "${t.audio.size} audio", "playlist %05d".format(t.playlist)).joinToString(" · "), color = dim, fontSize = 13.sp)
                         }
                     }
                     if (extras.isNotEmpty()) { Text("Extras", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp)); extras.forEach { Item(it) } }
                     if (shorts.isNotEmpty()) {
-                        Text((if (showShort) "Hide" else "Show") + " ${shorts.size} short clips (logos, warnings, menu loops)", color = Accent, modifier = Modifier.clickable { showShort = !showShort }.padding(vertical = 10.dp))
+                        Text((if (showShort) "Hide" else "Show") + " ${shorts.size} short clips (logos, warnings, menu loops)", color = skin.fill, modifier = Modifier.clickable { showShort = !showShort }.padding(vertical = 10.dp))
                         if (showShort) shorts.forEach { Item(it) }
                     }
                 }
@@ -547,7 +578,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun Toggle(title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
         Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text(title, fontSize = 16.sp); if (detail.isNotBlank()) Text(detail, color = Dim, fontSize = 13.sp) }
+            Column(Modifier.weight(1f)) { Text(title, fontSize = 16.sp); if (detail.isNotBlank()) Text(detail, color = dim, fontSize = 13.sp) }
             Switch(checked = on, onCheckedChange = set)
         }
     }
@@ -557,12 +588,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val s = settings
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(Ic.back, "Back") { page = "library" }
+                IconBtn(Ic.back, "Back", below = true) { page = "library" }
                 Spacer(Modifier.width(14.dp)); Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(12.dp))
             Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
-            Text("Every .iso in these folders (and their subfolders) shows up in the library.", color = Dim, fontSize = 13.sp)
+            Text("Every .iso in these folders (and their subfolders) shows up in the library.", color = dim, fontSize = 13.sp)
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
             folders.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -582,6 +613,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } }
                 }
             }
+            Toggle("Theme the menus too", "The library and settings wear the same look as the player controls. Off: plain menus, themed player only.", s.themeMenus) { applySettings(s.copy(themeMenus = it)) }
             Toggle("Easy controls", "", s.easyControls) { applySettings(s.copy(easyControls = it)) }
             Column(Modifier.padding(start = 4.dp, bottom = 8.dp)) {
                 listOf("Tap the picture: show or hide the controls",
@@ -589,18 +621,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Double tap the left or right side: back or forward 10 seconds",
                     "Pinch and drag the picture: move the screen",
                     "Pinch with both hands and pull apart: resize (experimental)",
-                    "When locked, pinch and hold on the picture until the ring fills to unlock").forEach { Text("·  $it", color = Dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                    "When locked, pinch and hold on the picture until the ring fills to unlock").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
             Toggle("Smooth curve (experimental)", "Bend the curved screen as one sheet instead of flat strips. If the picture looks doubled or upside down, turn this off and tell me.", s.smoothCurve) { applySettings(s.copy(smoothCurve = it), true) }
+            if (s.smoothCurve) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+                Text("Mapping", color = dim, fontSize = 13.sp)
+                listOf("A", "B", "C", "D").forEachIndexed { v, n -> Pill(n, s.meshVariant == v) { applySettings(s.copy(meshVariant = v), true) } }
+                Text("Try each with a curve on; one of them should look right.", color = dim, fontSize = 13.sp)
+            }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Decoder", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(0 to "Auto", 1 to "Single thread", 2 to "Multi-thread").forEach { (v, n) -> Pill(n, s.decoder == v) { applySettings(s.copy(decoder = v)) } }
             }
-            Text("Auto starts on one thread and moves to several if the picture stalls.", color = Dim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+            Text("Auto starts on one thread and moves to several if the picture stalls.", color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(20.dp))
             Text("ISO Player $VERSION · github.com/qualiaware/iso-player", color = Color(0xFF6F7B87), fontSize = 12.sp)
-            Text("Unencrypted images only.", color = Color(0xFF6F7B87), fontSize = 12.sp)
+            Text("For discs you own. Plays unencrypted images only and has no way to decrypt anything.", color = Color(0xFF6F7B87), fontSize = 12.sp)
         }
     }
 
@@ -611,8 +648,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (!controlsShown) return@BoxWithConstraints
             val barH = if (drawerOpen) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else maxHeight
-            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, Skins.getOrElse(if (settings.barStyle == 0) 0 else settings.barStyle - 1) { Skins[0] }) }
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) {
+                Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, playerSkin) }
                 if (drawerOpen) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
             }
         }
@@ -626,7 +663,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val bs = RoundedCornerShape(k.btnRadius)
         val font = if (k.mono) androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default
         @Composable fun B(icon: ImageVector, label: String, on: Boolean = false, size: Dp = 52.dp, onClick: () -> Unit) =
-            IconBtn(icon, label, size, if (on && console) Color(0xFF2B3A55) else k.btn, k.fg, bs, if (on && !console) k.fill else k.btnBorder, onClick)
+            IconBtn(icon, label, size, if (on && console) Color(0xFF2B3A55) else k.btn, k.fg, bs, if (on && !console) k.fill else k.btnBorder, onClick = onClick)
         Surface(Modifier.fillMaxSize(), color = k.panel, shape = RoundedCornerShape(k.radius), border = androidx.compose.foundation.BorderStroke(1.dp, k.border)) {
             Column {
                 if (k.title != null) Row(Modifier.fillMaxWidth().background(k.title).padding(horizontal = 12.dp, vertical = 2.dp)) {
@@ -649,11 +686,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             B(Ic.lock, "Lock hand controls") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconBtn(Ic.prev, "Previous chapter", 46.dp, Color.Transparent, k.fg) { seekTo(t.chaptersMs.lastOrNull { it < positionMs - 3000 } ?: 0L) }
+                            IconBtn(Ic.prev, "Previous chapter", 46.dp, Color.Transparent, k.fg, border = Color.Transparent) { seekTo(t.chaptersMs.lastOrNull { it < positionMs - 3000 } ?: 0L) }
                             TextButton(onClick = { seekTo(positionMs - 10_000) }) { Text("−10", color = k.fg, fontFamily = font) }
-                            IconBtn(if (isPlaying) Ic.pause else Ic.play, "Play or pause", 64.dp, k.accent, k.accentFg, bs, if (console) Color.Transparent else k.btnBorder) { togglePlay() }
+                            IconBtn(if (isPlaying) Ic.pause else Ic.play, "Play or pause", 64.dp, k.accent, k.accentFg, if (k.orb) CircleShape else bs, if (console) Color.Transparent else if (k.orb) k.fill else k.btnBorder) { togglePlay() }
                             TextButton(onClick = { seekTo(positionMs + 30_000) }) { Text("+30", color = k.fg, fontFamily = font) }
-                            IconBtn(Ic.next, "Next chapter", 46.dp, Color.Transparent, k.fg) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
+                            IconBtn(Ic.next, "Next chapter", 46.dp, Color.Transparent, k.fg, border = Color.Transparent) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box {
@@ -670,7 +707,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 }
                             }
                             B(Ic.screen, "Screen settings", drawerOpen) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
-                            if (console) IconBtn(Ic.close, "Close movie", bg = Color(0xFF3A1F24), fg = Color(0xFFFF9AA5)) { stopPlayback() } else B(Ic.close, "Close movie") { stopPlayback() }
+                            if (console) IconBtn(Ic.close, "Close movie", bg = Color(0xFF3A1F24), fg = Color(0xFFFF9AA5), border = Color.Transparent) { stopPlayback() } else B(Ic.close, "Close movie") { stopPlayback() }
                         }
                     }
                 }
@@ -766,16 +803,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun Adjust(label: String, value: Float, range: ClosedFloatingPointRange<Float>, text: String, relayout: Boolean = false, set: (Float) -> Settings) {
         Column {
-            Row { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = Color(0xFFC5CCD8)); Text(text, fontSize = 13.sp, color = Dim) }
-            Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = { applySettings(set(it), relayout) }, valueRange = range, modifier = Modifier.height(34.dp))
+            Row { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = Color(0xFFC5CCD8)); Text(text, fontSize = 13.sp, color = dim) }
+            Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = { applySettings(set(it), relayout) }, valueRange = range, modifier = Modifier.height(34.dp),
+                onValueChangeFinished = { if (relayout && playingTitle != null) xr.placeControls(controlsShown, drawerOpen) })
         }
     }
 
     @Composable
     private fun Drawer() {
         val s = settings
-        Surface(Modifier.fillMaxSize(), color = Card, shape = RoundedCornerShape(26.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
+        val k = playerSkin
+        Surface(Modifier.fillMaxSize(), color = k.panel, shape = RoundedCornerShape(if (k === Skins[0]) 26.dp else k.radius), border = androidx.compose.foundation.BorderStroke(1.dp, k.border)) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Look", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                StyleNames.withIndex().chunked(3).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } } }
+                }
+                Spacer(Modifier.height(8.dp))
                 Text("Screen", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Adjust("Size", s.width, 1f..8f, "%.1f m".format(s.width), true) { s.copy(width = it) }
                 Adjust("Distance", s.distance, 1.2f..12f, "%.1f m".format(s.distance), true) { s.copy(distance = it) }
@@ -791,7 +835,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Pill("2D", s.mode == 1) { applySettings(s.copy(mode = 1)) }
                 }
                 Adjust("Brightness", s.brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
-                Adjust("Dim the room", s.roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                Adjust("dim the room", s.roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 Adjust("3D depth shift", s.convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
                 Adjust("Zoom", s.zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
                 Spacer(Modifier.height(8.dp))
@@ -816,6 +860,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
             o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread",
             o.optString("gl"), diag),
-            fontSize = 11.sp, lineHeight = 14.sp, color = if (ms > 38) Color(0xFFFF8A80) else Dim)
+            fontSize = 11.sp, lineHeight = 14.sp, color = if (ms > 38) Color(0xFFFF8A80) else dim)
     }
 }

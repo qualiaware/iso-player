@@ -18,7 +18,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Chapters, seeking, and resume where you left off
 - Tap the screen to show or hide the controls. Double tap to play/pause, double tap the sides to skip, pinch and drag to move the screen.
 - A lock for hand controls, so a stray pinch doesn't move anything
-- A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark.
+- A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark, and the menus can wear them too.
 
 ## What it doesn't do
 
@@ -74,6 +74,12 @@ build/host/mvctest some-disc.iso 200
 - [edge264](https://github.com/tvlabs/edge264), BSD-3-Clause. This is the MVC decoder and the reason any of this works.
 - [libbluray](https://code.videolan.org/videolan/libbluray) and [libudfread](https://code.videolan.org/videolan/libudfread), LGPL-2.1+
 - [FFmpeg](https://ffmpeg.org), LGPL-2.1+ as configured here (audio decoders and PGS subtitles only)
+
+## Fine print
+
+This is for playing discs you own. It only reads unencrypted images, it has no decryption code of any kind, and it never will. I don't condone piracy and I'm not going to help anyone with it.
+
+Blu-ray, Blu-ray 3D, Dolby, DTS and Xreal are trademarks of their owners. This project isn't affiliated with or endorsed by any of them.
 
 ## License
 
