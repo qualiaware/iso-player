@@ -1,0 +1,37 @@
+package cc.qualia.depthplay
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.unit.dp
+
+/** The handful of line icons the app uses, built from path strings so there is no icon library to ship. */
+object Ic {
+    private fun make(d: String, filled: Boolean = false): ImageVector =
+        ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f).addPath(
+            pathData = PathParser().parsePathString(d).toNodes(),
+            fill = if (filled) SolidColor(Color.White) else null,
+            stroke = if (filled) null else SolidColor(Color.White),
+            strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
+        ).build()
+
+    val play = make("M8 5l11 7-11 7z", true)
+    val pause = make("M7 5h3.5v14H7zM13.5 5H17v14h-3.5z", true)
+    val prev = make("M6 5v14M19 5l-10 7 10 7z")
+    val next = make("M18 5v14M5 5l10 7-10 7z")
+    val center = make("M12 8.8a3.2 3.2 0 1 0 0 6.4a3.2 3.2 0 1 0 0-6.4zM12 2v4M12 18v4M2 12h4M18 12h4")
+    val curve = make("M3 7c6 4 12 4 18 0M3 17c6-4 12-4 18 0M3 7v10M21 7v10")
+    val lock = make("M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2zM8 11V8a4 4 0 0 1 8 0v3")
+    val audio = make("M4 9h3l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11")
+    val subs = make("M5.5 5h13a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9A2.5 2.5 0 0 1 5.5 5zM7 13h5M14 13h3M7 16h3M12 16h5")
+    val screen = make("M4.5 5h15A1.5 1.5 0 0 1 21 6.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 15.5v-9A1.5 1.5 0 0 1 4.5 5zM8 21h8")
+    val gear = make("M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2")
+    val close = make("M6 6l12 12M18 6L6 18")
+    val follow = make("M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z")
+    val list = make("M4 6h16M4 12h16M4 18h16")
+    val grid = make("M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z")
+    val back = make("M15 5l-7 7 7 7")
+}

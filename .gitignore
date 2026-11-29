@@ -9,3 +9,4 @@ local.properties
 *.jks
 .idea/
 *.iml
+third_party/ffmpeg/host/

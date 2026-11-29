@@ -10,6 +10,7 @@ object Native {
     external fun open(h: Long, fd: Int, tmpDir: String): Boolean
     external fun error(h: Long): String
     external fun describe(h: Long): String
+    external fun cover(h: Long): ByteArray?
     external fun selectTitle(h: Long, title: Int, audio: Int, sub: Int, startMs: Long): Boolean
     external fun setSurfaces(h: Long, surfaces: Array<Surface>?)
     external fun setPlaying(h: Long, playing: Boolean)

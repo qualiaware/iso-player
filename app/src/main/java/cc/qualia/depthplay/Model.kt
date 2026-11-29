@@ -52,9 +52,17 @@ data class Settings(
     val subShift: Float = 0f,        // percent of height
     val decoder: Int = 0,            // 0 auto, 1 single thread, 2 multi thread
     val showStats: Boolean = false,
+    val alwaysResume: Boolean = true,
+    val gallery: Boolean = false,
+    val easyControls: Boolean = true,
+    val smoothCurve: Boolean = false,
+    val barStyle: Int = 0,           // 0 console strip, 1 timeline
 )
 
-class Store(ctx: Context) {
+class Store(private val ctx: Context) {
+    /** Where a disc's cover picture is cached, keyed by the file it came from. */
+    fun coverFile(uri: String): java.io.File = java.io.File(java.io.File(ctx.filesDir, "covers").apply { mkdirs() }, Integer.toHexString(uri.hashCode()) + ".jpg")
+
     private val p = ctx.getSharedPreferences("depthplay", Context.MODE_PRIVATE)
 
     fun loadSettings(): Settings {
@@ -65,7 +73,8 @@ class Store(ctx: Context) {
                 o.optDouble("dim", 0.0).toFloat(), o.optDouble("conv", 0.0).toFloat(), o.optDouble("zoom", 1.0).toFloat(),
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
                 o.optDouble("height", 0.0).toFloat(), o.optInt("curve", 0), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
-                o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false))
+                o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
+                o.optBoolean("alwaysResume", true), o.optBoolean("gallery", false), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0))
         } catch (e: Exception) { Settings() }
     }
 
@@ -74,6 +83,7 @@ class Store(ctx: Context) {
             .put("conv", s.convergence.toDouble()).put("zoom", s.zoom.toDouble()).put("width", s.width.toDouble()).put("dist", s.distance.toDouble())
             .put("height", s.height.toDouble()).put("curve", s.curve).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
+            .put("alwaysResume", s.alwaysResume).put("gallery", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle)
         p.edit().putString("settings", o.toString()).apply()
     }
 

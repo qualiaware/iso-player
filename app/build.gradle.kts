@@ -12,15 +12,26 @@ android {
         applicationId = "cc.qualia.depthplay"
         minSdk = 34
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.6"
+        versionCode = 7
+        versionName = "0.7.0"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release") } }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
+    // Release signing comes from ~/.gradle/gradle.properties (ISO_KEYSTORE, ISO_KEYSTORE_PASSWORD, ISO_KEY_ALIAS).
+    // Without those the release build falls back to the debug key so the project still builds for anyone.
+    val ks = providers.gradleProperty("ISO_KEYSTORE").orNull
+    signingConfigs {
+        if (ks != null) create("release") {
+            storeFile = file(ks)
+            storePassword = providers.gradleProperty("ISO_KEYSTORE_PASSWORD").get()
+            keyAlias = providers.gradleProperty("ISO_KEY_ALIAS").get()
+            keyPassword = providers.gradleProperty("ISO_KEYSTORE_PASSWORD").get()
+        }
+    }
     buildTypes {
         debug { isJniDebuggable = false }
-        release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") }
+        release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName(if (ks != null) "release" else "debug") }
     }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

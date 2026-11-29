@@ -2,22 +2,27 @@
 
 Rough order. Things move around depending on what annoys me most that week.
 
-## Now
+Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1.0 is when I'm actually happy with it.
+
+## Done in 0.7
 
 - UI pass: a wide control bar that fits how the glasses actually see (wider than tall), quick buttons next to the transport, and screen settings that slide out to the side instead of piling up underneath
+- A second, quieter control layout (just a timeline and words). Pick either in settings.
+- Seek bar wakes up under the pointer and shows where you'd land
 - Library with a list view and a gallery view, an "always resume" switch, and a real settings page
 - Controls fully disappear when you tap the screen. No leftover handle.
 - Grab the screen to move it, double tap to play/pause, double tap left or right to skip
 - Lock for hand controls, unlocked with a pinch and hold
+- "Follow me": the screen trails your view until you tap it
 - A less cluttered title list when you open a disc, with cover art when the disc has it
 
 ## Next
 
 - **Video files, not just discs.** MKV and MP4 with MVC (what MakeMKV gives you), MV-HEVC, full and half side-by-side, and over-under. With manual overrides for layout, eye swap and aspect ratio for when auto-detect gets it wrong.
 - **3D VR180.**
-- **A properly smooth curved screen.** Right now the curve is built from flat strips and you can tell.
-- Two-hand pinch to resize.
-- A "follow me" button on the screen that tracks your view until you tap again.
+- **A properly smooth curved screen.** The default curve is built from flat strips and you can tell. There's an experimental smooth one behind a switch.
+- Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
+- More retro skins for the controls.
 
 ## Later
 

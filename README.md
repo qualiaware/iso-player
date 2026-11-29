@@ -1,10 +1,10 @@
 # ISO Player
 
-MVC 3D .iso player for Android XR.
+MVC 3D .iso player for the Xreal Aura.
 
-I have a pile of 3D Blu-ray images and couldn't find a native player that would actually play them on my Xreal Aura. I also really didn't want to re-encode everything on a PC first. So this opens the .iso and plays it in 3D, on the fly.
+This opens decrypted .iso files and plays them in 3D, on the fly, on the Aura.
 
-It's early. It works on my Aura, and that's the only device it has been tested on.
+It's early, and it has only been tested on the Aura. It's built on Android XR, so it might run on other headsets like Galaxy XR, but I haven't tried it and I'm not promising anything there.
 
 ## What it does
 
@@ -15,7 +15,9 @@ It's early. It works on my Aura, and that's the only device it has been tested o
 - A floating screen you can resize, push back, raise, curve, and dim the room around
 - 3D, swapped eyes, or plain 2D
 - Chapters, seeking, and resume where you left off
-- Tap the screen to show or hide the controls
+- Tap the screen to show or hide the controls. Double tap to play/pause, double tap the sides to skip, pinch and drag to move the screen.
+- A lock for hand controls, so a stray pinch doesn't move anything
+- Two control layouts to pick from: a console strip or a bare timeline
 
 ## What it doesn't do
 
@@ -31,11 +33,11 @@ Grab the latest APK from [Releases](../../releases) and sideload it:
 adb install -r ISOPlayer-x.y.apk
 ```
 
-Or just open the APK on the device. It needs Android XR.
+Or just open the APK on the device. It's made for the Aura. Other Android XR devices are untested.
 
 ## Performance
 
-The second eye has no hardware decoder on Android, so both views are decoded on the CPU. On the Aura a 1080p disc takes about 27 ms per stereo frame on a single thread. It has to stay under 41.7 ms to hold 24 fps, so there's headroom, but not a ton.
+The second eye has no hardware decoder on Android, so both views are decoded on the CPU. On my Aura a 1080p disc takes about 27 ms per stereo frame on a single thread. It has to stay under 41.7 ms to hold 24 fps, so there's headroom, but not a ton.
 
 The decoder setting defaults to Auto: it starts single threaded and switches to multiple threads if the picture starts stalling. Multi-thread is faster but the decoder's author still calls it experimental. If you want to see how your device is doing, turn on "Show playback stats".
 

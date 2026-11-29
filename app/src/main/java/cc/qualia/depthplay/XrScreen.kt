@@ -1,8 +1,14 @@
 package cc.qualia.depthplay
 
 import android.app.Activity
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import android.view.View
 import androidx.xr.arcore.ArDevice
 import androidx.xr.arcore.TrackingState
 import androidx.xr.runtime.Config
@@ -18,30 +24,46 @@ import androidx.xr.scenecore.Entity
 import androidx.xr.scenecore.ExperimentalSurfaceEntityPixelDimensionsApi
 import androidx.xr.scenecore.InputEvent
 import androidx.xr.scenecore.InteractableComponent
+import androidx.xr.scenecore.PanelEntity
+import androidx.xr.scenecore.Space
 import androidx.xr.scenecore.SpatialCapability
 import androidx.xr.scenecore.SurfaceEntity
 import androidx.xr.scenecore.scene
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
 
+/** What the screen reports back to the app. */
+interface ScreenEvents {
+    fun settings(): Settings
+    fun locked(): Boolean
+    fun onTap()
+    /** zone: -1 left third, 0 middle, 1 right third */
+    fun onDoubleTap(zone: Int)
+    /** The viewer dragged or resized the screen; null fields are unchanged. */
+    fun onPlaced(distance: Float?, width: Float?, final: Boolean)
+    fun onUnlocked()
+}
+
 /**
- * Owns the floating stereo screen: one flat quad, or several narrow quads laid along an arc for a curved screen.
- * The app's own window becomes the control bar that sits under it.
+ * Owns the floating stereo screen and the gestures on it. The picture is one flat quad, a row of narrow quads
+ * along an arc, or (experimental) a single curved mesh. The app's own window becomes the control bar under it.
  */
-class XrScreen(private val activity: Activity, private val onTap: () -> Unit) {
+class XrScreen(private val activity: Activity, private val events: ScreenEvents) {
     var session: Session? = null
         private set
     private var root: Entity? = null
     private var facets: List<SurfaceEntity> = emptyList()
-    private var builtCurve = -1
+    private var builtKind = -1                      // 0 flat, 1 strips, 2 mesh
     private var head = Vector3(0f, 0f, 0f)
     private var forward = Vector3(0f, 0f, -1f)
     private var haveAnchor = false
-    private var lastTap = 0L
     private var anchor = "none"
     private val notes = ArrayList<String>()
     private fun note(s: String) { Log.i(TAG, s); if (notes.size < 8) notes.add(s.take(110)) }
-    var attachToBar = false
+    private val ui = Handler(Looper.getMainLooper())
 
     val available: Boolean get() = session != null
 
@@ -62,138 +84,319 @@ class XrScreen(private val activity: Activity, private val onTap: () -> Unit) {
     }
 
     fun canShow3D(): Boolean = session?.scene?.spatialCapabilities?.contains(SpatialCapability.SPATIAL_3D_CONTENT) == true
-
     fun enterFullSpace() { try { session?.scene?.requestFullSpaceMode() } catch (e: Throwable) { note("full space: $e") } }
     fun enterHomeSpace() { try { session?.scene?.requestHomeSpaceMode() } catch (e: Throwable) { Log.i(TAG, "home space: $e") } }
-
-    /** Remember where the viewer is and which way they face; the screen is laid out relative to that. */
-    fun recenter() {
-        val s = session ?: return
-        var ok = false
-        try {
-            val state = ArDevice.getInstance(s).state.value
-            if (state.trackingState != TrackingState.TRACKING) throw IllegalStateException("not tracking")
-            val p = s.scene.perceptionSpace.transformPoseTo(state.devicePose, s.scene.activitySpace)
-            val f = p.forward
-            if (f.length > 0.5f) {
-                // Follow where the viewer is actually looking, up or down included (lying back, looking at the ceiling...).
-                val n = f.toNormalized()
-                val y = n.y.coerceIn(-0.94f, 0.94f)
-                val flat = Vector3(n.x, 0f, n.z)
-                val fl = if (flat.length > 0.05f) flat.toNormalized() else Vector3(forward.x, 0f, forward.z).toNormalized()
-                val c = kotlin.math.sqrt(1f - y * y)
-                head = p.translation; forward = Vector3(fl.x * c, y, fl.z * c); ok = true; anchor = "head tracking"
-            }
-        } catch (e: Throwable) { note("head pose unavailable: $e") }
-        if (!ok) {
-            // Fall back to the app window: assume the viewer is about 1.3 m in front of it.
-            try {
-                val p = s.scene.mainPanelEntity.getPose()
-                val f = p.forward
-                val flat = Vector3(f.x, 0f, f.z)
-                forward = if (flat.length > 0.2f) flat.toNormalized() else Vector3(0f, 0f, -1f)
-                head = p.translation - forward * 0.95f + Vector3(0f, 0.62f, 0f)
-                anchor = "app window"
-            } catch (e: Throwable) { head = Vector3(0f, 0f, 1.3f); forward = Vector3(0f, 0f, -1f); anchor = "default"; note("panel pose: $e") }
-        }
-        haveAnchor = true
-    }
-
-    // Rotation whose back (-Z) points along the viewing direction, so the front (+Z) faces the viewer:
-    // turn about the vertical axis, then tip up or down. Built by hand to avoid look-at convention surprises.
-    private fun facing(): Quaternion {
-        val yaw = Math.toDegrees(kotlin.math.atan2(-forward.x.toDouble(), -forward.z.toDouble())).toFloat()
-        val pitch = Math.toDegrees(kotlin.math.asin(forward.y.toDouble().coerceIn(-1.0, 1.0))).toFloat()
-        return Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), yaw) * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), pitch)
-    }
-    private fun upDir(): Vector3 = facing() * Vector3(0f, 1f, 0f)
 
     /** Calls back when the system re-centres the space (for example the glasses' recenter button). */
     fun onSystemRecenter(cb: () -> Unit) {
         try { session?.scene?.activitySpace?.addOriginChangedListener(activity.mainExecutor) { cb() } } catch (t: Throwable) { note("origin listener: $t") }
     }
 
-    /** True when the next layout has to replace the surfaces (flat <-> curved, or nothing built yet). */
-    fun needsRebuild(st: Settings): Boolean = root == null || builtCurve != st.curve.coerceAtMost(1)
+    private fun headPose(): Pose? {
+        val s = session ?: return null
+        return try {
+            val state = ArDevice.getInstance(s).state.value
+            if (state.trackingState != TrackingState.TRACKING) null
+            else s.scene.perceptionSpace.transformPoseTo(state.devicePose, s.scene.activitySpace)
+        } catch (e: Throwable) { null }
+    }
 
-    @OptIn(ExperimentalSurfaceEntityPixelDimensionsApi::class)
+    /** Remember where the viewer is and which way they are looking; the screen is laid out relative to that. */
+    fun recenter() {
+        val s = session ?: return
+        var ok = false
+        val p = headPose()
+        if (p != null && p.forward.length > 0.5f) {
+            val n = p.forward.toNormalized()
+            val y = n.y.coerceIn(-0.94f, 0.94f)
+            val flat = Vector3(n.x, 0f, n.z)
+            val fl = if (flat.length > 0.05f) flat.toNormalized() else Vector3(forward.x, 0f, forward.z).toNormalized()
+            val c = kotlin.math.sqrt(1f - y * y)
+            head = p.translation; forward = Vector3(fl.x * c, y, fl.z * c); ok = true; anchor = "head tracking"
+        }
+        if (!ok && !haveAnchor) {
+            // No head pose: fall back to the app window and assume the viewer sits about a metre in front of it.
+            try {
+                val pp = s.scene.mainPanelEntity.getPose()
+                val flat = Vector3(pp.forward.x, 0f, pp.forward.z)
+                forward = if (flat.length > 0.2f) flat.toNormalized() else Vector3(0f, 0f, -1f)
+                head = pp.translation - forward * 0.95f + Vector3(0f, 0.62f, 0f)
+                anchor = "app window"
+            } catch (e: Throwable) { head = Vector3(0f, 0f, 1.3f); forward = Vector3(0f, 0f, -1f); anchor = "default" }
+        }
+        haveAnchor = true
+    }
+
+    // Rotation whose back (-Z) points along the viewing direction, so the front (+Z) faces the viewer.
+    private fun facing(): Quaternion {
+        val yaw = Math.toDegrees(kotlin.math.atan2(-forward.x.toDouble(), -forward.z.toDouble())).toFloat()
+        val pitch = Math.toDegrees(kotlin.math.asin(forward.y.toDouble().coerceIn(-1.0, 1.0))).toFloat()
+        return Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), yaw) * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), pitch)
+    }
+    private fun upDir(): Vector3 = facing() * Vector3(0f, 1f, 0f)
+    private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
+
+    private fun kindFor(st: Settings) = if (st.curve == 0) 0 else if (st.smoothCurve) 2 else 1
+    private fun radiusFor(st: Settings) = st.distance * when (st.curve) { 1 -> 2.2f; 2 -> 1.4f; else -> 1.0f }
+
+    /** True when the next layout has to replace the surfaces (flat, strips and mesh are different builds). */
+    fun needsRebuild(st: Settings): Boolean = root == null || builtKind != kindFor(st)
+
+    private fun floats(n: Int) = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    // One smooth curved sheet. Texture coordinates address the whole side-by-side picture: left eye uses the left half.
+    private fun curvedMesh(w: Float, h: Float, radius: Float): SurfaceEntity.Shape {
+        val cols = 48
+        val theta = w / radius
+        fun eye(u0: Float): SurfaceEntity.Shape.TriangleMesh {
+            val pos = floats((cols + 1) * 2 * 3); val uv = floats((cols + 1) * 2 * 2)
+            val idx = ByteBuffer.allocateDirect(cols * 12 * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
+            for (i in 0..cols) {
+                val s = i / cols.toFloat(); val phi = (s - 0.5f) * theta
+                for (row in 0..1) {
+                    pos.put(radius * sin(phi)); pos.put(if (row == 0) h / 2f else -h / 2f); pos.put(radius - radius * cos(phi))
+                    uv.put(u0 + 0.5f * s); uv.put(row.toFloat())
+                }
+            }
+            for (i in 0 until cols) {
+                val a = i * 2; val b = a + 1; val c = a + 2; val d = a + 3
+                intArrayOf(a, b, c, c, b, d, a, c, b, c, d, b).forEach { idx.put(it) }     // both windings: visible from either side
+            }
+            pos.rewind(); uv.rewind(); idx.rewind()
+            return SurfaceEntity.Shape.TriangleMesh(pos, uv, idx)
+        }
+        return SurfaceEntity.Shape.CustomMesh(eye(0f), eye(0.5f))
+    }
+
     /** Creates or re-shapes the screen. Returns new surfaces when they had to be rebuilt, else null. */
+    @OptIn(ExperimentalSurfaceEntityPixelDimensionsApi::class)
     fun layout(st: Settings): Array<Surface>? {
         val s = session ?: return null
         if (!haveAnchor) recenter()
         val w = st.width; val h = w * 9f / 16f
-        val centre = head + forward * st.distance + upDir() * st.height
         var created: Array<Surface>? = null
-        if (root == null || builtCurve != st.curve.coerceAtMost(1)) {
+        var kind = kindFor(st)
+        if (root == null || builtKind != kind) {
             dispose()
-            root = Entity.create(s, "screen", Pose(centre, facing()))
-            val k = if (st.curve == 0) 1 else FACETS
-            facets = (0 until k).map {
-                val e = SurfaceEntity.create(s, Pose.Identity, SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h)), SurfaceEntity.StereoMode.SIDE_BY_SIDE)
+            root = Entity.create(s, "screen", Pose(centre(st), facing()))
+            var shapes: List<SurfaceEntity.Shape>? = null
+            if (kind == 2) {
+                try { shapes = listOf(curvedMesh(w, h, radiusFor(st))) } catch (t: Throwable) { note("mesh: $t"); kind = 1 }
+            }
+            val k = when (kind) { 0 -> 1; 2 -> 1; else -> FACETS }
+            facets = (0 until k).map { i ->
+                val shape = shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
+                val e = SurfaceEntity.create(s, Pose.Identity, shape, SurfaceEntity.StereoMode.SIDE_BY_SIDE)
                 e.parent = root
                 try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
-                try {
-                    e.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev ->
-                        if (ev.action == InputEvent.Action.UP) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastTap > 350) { lastTap = now; onTap() }
-                        }
-                    })
-                } catch (t: Throwable) { note("interactable: $t") }
+                try { e.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) }) } catch (t: Throwable) { note("interactable: $t") }
                 e
             }
-            builtCurve = st.curve.coerceAtMost(1)
+            builtKind = kind
             created = facets.map { it.getSurface() }.toTypedArray()
         }
-        try {
-            if (attachToBar) {
-                // Debug placement: hang the screen directly above and a little behind the control bar.
-                val panel = s.scene.mainPanelEntity
-                if (root?.parent != panel) root?.parent = panel
-                root?.setPose(Pose(Vector3(0f, panel.size.height / 2f + h / 2f + 0.05f, -0.3f), Quaternion.Identity))
-            } else {
-                if (root?.parent != s.scene.activitySpace) root?.parent = s.scene.activitySpace
-                root?.setPose(Pose(centre, facing()))
-            }
-        } catch (t: Throwable) { note("place: $t"); root?.setPose(Pose(centre, facing())) }
+        root?.setPose(Pose(centre(st), facing()))
         val k = facets.size
-        if (k == 1) {
-            facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h))
-            facets[0].setPose(Pose.Identity)
-        } else {
-            // Arc radius as a multiple of the viewing distance: deeper curve = tighter radius.
-            val radius = st.distance * when (st.curve) { 1 -> 2.2f; 2 -> 1.4f; else -> 1.0f }
-            val theta = w / radius
-            val step = theta / k
-            val facetW = 2f * radius * sin(step / 2f) * 1.002f
-            val apothem = radius * cos(step / 2f)
-            facets.forEachIndexed { i, e ->
-                val phi = (i - (k - 1) / 2f) * step
-                val pos = Vector3(apothem * sin(phi), 0f, radius - apothem * cos(phi))
-                e.shape = SurfaceEntity.Shape.Quad(FloatSize2d(facetW, h))
-                e.setPose(Pose(pos, Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.toDegrees(-phi.toDouble()).toFloat())))
+        when (builtKind) {
+            0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
+            2 -> try { facets[0].shape = curvedMesh(w, h, radiusFor(st)) } catch (t: Throwable) { note("mesh: $t") }
+            else -> {
+                val radius = radiusFor(st)
+                val step = (w / radius) / k
+                val facetW = 2f * radius * sin(step / 2f)
+                val apothem = radius * cos(step / 2f)
+                facets.forEachIndexed { i, e ->
+                    val phi = (i - (k - 1) / 2f) * step
+                    e.shape = SurfaceEntity.Shape.Quad(FloatSize2d(facetW, h))
+                    e.setPose(Pose(Vector3(apothem * sin(phi), 0f, radius - apothem * cos(phi)),
+                        Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.toDegrees(-phi.toDouble()).toFloat())))
+                }
             }
         }
         try { s.scene.spatialEnvironment.preferredPassthroughOpacity = (1f - st.roomDim).coerceIn(0f, 1f) } catch (t: Throwable) { }
         return created
     }
 
-    /** Puts the app window under the screen as a control bar (big) or a small handle (collapsed). */
-    fun placeControls(expanded: Boolean, wide: Boolean) {
+    fun surfaces(): Array<Surface> = facets.map { it.getSurface() }.toTypedArray()
+
+    // ------------------------------------------------------------------ gestures on the picture
+
+    private class Ptr(val t0: Long, val dir0: Vector3, val origin0: Vector3) { var moved = false; var dragging = false; var grabDist = 0f }
+    private val ptrs = HashMap<Any, Ptr>()
+    private var lastTapAt = 0L
+    private var pendingTap: Runnable? = null
+    private var resizeSep0 = 0f
+    private var resizeW0 = 0f
+    private var holdTick: Runnable? = null
+    private var ring: PanelEntity? = null
+    private var ringView: RingView? = null
+
+    private fun angle(a: Vector3, b: Vector3): Float {
+        val d = (a.toNormalized().dot(b.toNormalized())).coerceIn(-1f, 1f)
+        return Math.toDegrees(acos(d).toDouble()).toFloat()
+    }
+
+    // Where a pointing ray meets the screen plane, as 0..1 across the picture (0.5 when it misses).
+    private fun hitU(origin: Vector3, dir: Vector3, st: Settings): Pair<Float, Vector3?> {
+        val c = centre(st); val q = facing()
+        val n = q * Vector3(0f, 0f, 1f); val right = q * Vector3(1f, 0f, 0f)
+        val denom = dir.dot(n)
+        if (kotlin.math.abs(denom) < 1e-4f) return 0.5f to null
+        val t = (c - origin).dot(n) / denom
+        if (t <= 0f) return 0.5f to null
+        val hit = origin + dir * t
+        return ((hit - c).dot(right) / st.width + 0.5f) to hit
+    }
+
+    private fun onInput(ev: InputEvent) {
+        val st = events.settings()
+        val key: Any = ev.pointerType
+        when (ev.action) {
+            InputEvent.Action.DOWN -> {
+                ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
+                if (events.locked()) startHold(ev, st)
+                else if (ptrs.size == 2 && st.easyControls) {
+                    val l = ptrs.values.toList()
+                    resizeSep0 = angle(l[0].dir0, l[1].dir0).coerceAtLeast(1f); resizeW0 = st.width
+                    l.forEach { it.moved = true; it.dragging = false }
+                }
+            }
+            InputEvent.Action.MOVE -> {
+                val p = ptrs[key] ?: return
+                if (!p.moved && angle(ev.direction, p.dir0) > 2.5f) {
+                    p.moved = true
+                    cancelHold()
+                    if (!events.locked() && st.easyControls && ptrs.size == 1) {
+                        // Grab: from here the screen centre rides on the pointing ray at the distance it was grabbed.
+                        val c = centre(st)
+                        p.dragging = true; p.grabDist = (c - ev.origin).length
+                        forward = (c - head).toNormalized()
+                        events.onPlaced((c - head).length, null, false)
+                    }
+                }
+                if (events.locked()) return
+                if (ptrs.size == 2 && st.easyControls && resizeSep0 > 0f) {
+                    val dirs = ptrs.entries.map { if (it.key == key) ev.direction else (lastDir[it.key] ?: it.value.dir0) }
+                    val sep = angle(dirs[0], dirs[1])
+                    events.onPlaced(null, (resizeW0 * sep / resizeSep0).coerceIn(1f, 8f), false)
+                } else if (p.dragging) {
+                    val target = ev.origin + ev.direction.toNormalized() * p.grabDist
+                    val d = target - head
+                    if (d.length > 0.5f) { forward = d.toNormalized(); events.onPlaced(d.length.coerceIn(1.2f, 12f), null, false) }
+                }
+                lastDir[key] = ev.direction
+            }
+            InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
+                val p = ptrs.remove(key) ?: return
+                lastDir.remove(key)
+                cancelHold()
+                if (ptrs.isEmpty()) resizeSep0 = 0f
+                if (events.locked()) return
+                if (p.dragging || p.moved) { events.onPlaced(null, null, true); return }
+                if (ev.action == InputEvent.Action.CANCEL) return
+                val now = System.currentTimeMillis()
+                if (now - p.t0 > 450) return
+                if (!st.easyControls) { events.onTap(); return }
+                if (now - lastTapAt < DOUBLE_MS && pendingTap != null) {
+                    pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null; lastTapAt = 0
+                    val u = hitU(ev.origin, ev.direction, st).first
+                    events.onDoubleTap(if (u < 0.33f) -1 else if (u > 0.67f) 1 else 0)
+                } else {
+                    lastTapAt = now
+                    val r = Runnable { pendingTap = null; events.onTap() }
+                    pendingTap = r; ui.postDelayed(r, DOUBLE_MS)
+                }
+            }
+            else -> { }
+        }
+    }
+    private val lastDir = HashMap<Any, Vector3>()
+
+    // Locked: a steady pinch held on the picture fills a ring, then unlocks.
+    private fun startHold(ev: InputEvent, st: Settings) {
+        cancelHold()
+        val t0 = System.currentTimeMillis()
+        showRing(hitU(ev.origin, ev.direction, st).second, 0f)
+        val tick = object : Runnable {
+            override fun run() {
+                val f = (System.currentTimeMillis() - t0) / HOLD_MS.toFloat()
+                if (f >= 1f) { hideRing(); holdTick = null; ptrs.values.forEach { it.moved = true }; events.onUnlocked() }
+                else { ringView?.let { it.progress = f; it.invalidate() }; ui.postDelayed(this, 33) }
+            }
+        }
+        holdTick = tick; ui.postDelayed(tick, 33)
+    }
+    private fun cancelHold() { holdTick?.let { ui.removeCallbacks(it) }; holdTick = null; hideRing() }
+
+    private fun showRing(at: Vector3?, progress: Float) {
+        val s = session ?: return
+        try {
+            if (ring == null) {
+                val v = RingView(activity); ringView = v
+                ring = PanelEntity.create(s, v, IntSize2d(200, 200), "hold-ring")
+            }
+            ringView?.progress = progress
+            val pos = (at ?: centre(events.settings())) - forward * 0.12f
+            ring?.setPose(Pose(pos, facing()))
+            ring?.setEnabled(true)
+        } catch (t: Throwable) { note("ring: $t") }
+    }
+    private fun hideRing() { try { ring?.setEnabled(false) } catch (t: Throwable) { } }
+
+    private class RingView(ctx: Context) : View(ctx) {
+        var progress = 0f
+        private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 16f; color = 0x55FFFFFF }
+        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 16f; color = 0xFFFFFFFF.toInt(); strokeCap = Paint.Cap.ROUND }
+        init { setBackgroundColor(0x00000000) }
+        override fun onDraw(c: Canvas) {
+            val m = 24f
+            c.drawArc(m, m, width - m, height - m, 0f, 360f, false, track)
+            c.drawArc(m, m, width - m, height - m, -90f, 360f * progress.coerceIn(0f, 1f), false, arc)
+        }
+    }
+
+    // ------------------------------------------------------------------ the control bar (the app's own window)
+
+    /**
+     * shown: bar visible under the screen. drawer: the settings column is open, which makes the window wider and taller.
+     * Hidden means invisible and parked behind the picture, so nothing is left floating in view.
+     */
+    fun placeControls(shown: Boolean, drawer: Boolean) {
         val s = session ?: return
         try {
             val panel = s.scene.mainPanelEntity
-            panel.sizeInPixels = if (!expanded) IntSize2d(420, 120) else if (wide) IntSize2d(1300, 1100) else IntSize2d(1300, 420)
+            val st = events.settings()
+            if (!shown) {
+                panel.setAlpha(0f)
+                panel.setPose(Pose(centre(st) + forward * 0.6f, facing()))
+                return
+            }
+            panel.setAlpha(1f)
+            val oldPx = panel.sizeInPixels; val oldM = panel.size
+            val mPerPx = if (oldPx.width > 0) oldM.width / oldPx.width else 0.0007f
+            val wPx = if (drawer) BAR_W + DRAWER_W else BAR_W
+            val hPx = if (drawer) DRAWER_H else BAR_H
+            panel.sizeInPixels = IntSize2d(wPx, hPx)
             if (haveAnchor) {
-                val drop = if (!expanded) -0.60f else if (wide) -0.70f else -0.62f
-                val pos = head + forward * 0.95f + upDir() * drop
-                val tilt = Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -35f)
-                panel.setPose(Pose(pos, facing() * tilt))
+                val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -30f)
+                // Keep the bar itself where it was: the window grows to the right and upward when the drawer opens.
+                val shiftRight = (wPx - BAR_W) / 2f * mPerPx
+                val shiftUp = (hPx - BAR_H) / 2f * mPerPx
+                val pos = head + forward * 0.95f + upDir() * -0.62f + (q * Vector3(1f, 0f, 0f)) * shiftRight + (q * Vector3(0f, 1f, 0f)) * shiftUp
+                panel.setPose(Pose(pos, q))
             }
         } catch (t: Throwable) { note("controls: $t") }
     }
 
-    fun surfaces(): Array<Surface> = facets.map { it.getSurface() }.toTypedArray()
+    fun restoreWindow() {
+        val s = session ?: return
+        try {
+            val panel = s.scene.mainPanelEntity
+            panel.setAlpha(1f)
+            panel.sizeInPixels = IntSize2d(1700, 1000)
+            s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
+        } catch (t: Throwable) { }
+    }
 
     private fun v(p: Vector3) = "%.2f,%.2f,%.2f".format(p.x, p.y, p.z)
 
@@ -202,34 +405,32 @@ class XrScreen(private val activity: Activity, private val onTap: () -> Unit) {
         val s = session ?: return "no XR session"
         val sb = StringBuilder()
         try {
-            sb.append("capabilities: ").append(s.scene.spatialCapabilities.joinToString(",") { it.toString().substringAfterLast('.').take(22) })
-            sb.append("\nanchor: ").append(anchor).append(" · head ").append(v(head)).append(" · forward ").append(v(forward))
+            sb.append("anchor: ").append(anchor).append(" · head ").append(v(head)).append(" · forward ").append(v(forward))
             val panel = s.scene.mainPanelEntity
-            sb.append("\nbar: at ").append(v(panel.getPose(androidx.xr.scenecore.Space.ACTIVITY).translation)).append(" · %.2fx%.2f m · %dx%d px".format(panel.size.width, panel.size.height, panel.sizeInPixels.width, panel.sizeInPixels.height))
+            sb.append("\nbar: %.2fx%.2f m · %dx%d px".format(panel.size.width, panel.size.height, panel.sizeInPixels.width, panel.sizeInPixels.height))
             val r = root
-            if (r == null) sb.append("\nscreen: not created") else {
-                sb.append("\nscreen: ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(androidx.xr.scenecore.Space.ACTIVITY).translation))
-                facets.firstOrNull()?.let { f -> sb.append(" · %.2fx%.2f m · enabled %s · alpha %.1f · surface valid %s".format(f.dimensions.width, f.dimensions.height, f.isEnabled(true), f.getAlpha(androidx.xr.scenecore.Space.ACTIVITY), f.getSurface().isValid)) }
-            }
+            if (r == null) sb.append("\nscreen: not created") else
+                sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh")[builtKind.coerceIn(0, 2)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
         } catch (t: Throwable) { sb.append("\ndiag error: ").append(t.toString().take(100)) }
         if (notes.isNotEmpty()) sb.append("\nnotes: ").append(notes.joinToString(" | "))
         return sb.toString()
     }
 
-    fun restoreWindow() {
-        val s = session ?: return
-        try {
-            s.scene.mainPanelEntity.sizeInPixels = IntSize2d(1500, 1000)
-            s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
-        } catch (t: Throwable) { }
-    }
-
     fun dispose() {
+        cancelHold()
         facets.forEach { try { it.dispose() } catch (t: Throwable) { } }
         facets = emptyList()
         try { root?.dispose() } catch (t: Throwable) { }
-        root = null; builtCurve = -1
+        root = null; builtKind = -1
+        ptrs.clear(); lastDir.clear()
     }
 
-    companion object { const val TAG = "depthplay"; const val FACETS = 5 }
+    companion object {
+        const val TAG = "isoplayer"
+        const val FACETS = 8
+        const val DOUBLE_MS = 300L
+        const val HOLD_MS = 1500L
+        const val BAR_W = 1760; const val BAR_H = 330
+        const val DRAWER_W = 620; const val DRAWER_H = 980
+    }
 }

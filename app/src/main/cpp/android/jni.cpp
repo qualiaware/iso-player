@@ -35,6 +35,13 @@ FN(jboolean, open)(JNIEnv* env, jobject, jlong h, jint fd, jstring tmp) {
 }
 
 FN(jstring, error)(JNIEnv* env, jobject, jlong h) { return env->NewStringUTF(E(h)->player.error().c_str()); }
+FN(jbyteArray, cover)(JNIEnv* env, jobject, jlong h) {
+    const BdSource* s = E(h)->player.source();
+    if (!s || s->cover().empty()) return nullptr;
+    jbyteArray a = env->NewByteArray((jsize)s->cover().size());
+    env->SetByteArrayRegion(a, 0, (jsize)s->cover().size(), (const jbyte*)s->cover().data());
+    return a;
+}
 FN(jstring, describe)(JNIEnv* env, jobject, jlong h) { return env->NewStringUTF(E(h)->player.describeJson().c_str()); }
 
 FN(jboolean, selectTitle)(JNIEnv*, jobject, jlong h, jint title, jint audio, jint sub, jlong startMs) {

@@ -41,10 +41,14 @@ public:
     int mainTitle() const { return main_; }
     bluray* bd() const { return bd_; }
     const std::string& discName() const { return name_; }
+    // Cover picture from the disc's own metadata (JPEG bytes), empty when the disc has none.
+    const std::vector<uint8_t>& cover() const { return cover_; }
     std::string error;
 
 private:
     void loadDependentClips(BdTitle& t);
+    void loadMeta();
+    std::vector<uint8_t> cover_;
     bluray* bd_ = nullptr;
     int fd_ = -1;
     std::string tmpDir_, name_;

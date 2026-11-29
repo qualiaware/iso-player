@@ -40,6 +40,7 @@ bool BdSource::open(int fd, const std::string& path, const std::string& tmpDir) 
     if (di->disc_name) name_ = di->disc_name;
     if (name_.empty() && di->udf_volume_id) name_ = di->udf_volume_id;
 
+    loadMeta();
     uint32_t n = bd_get_titles(bd_, TITLES_RELEVANT, 60);
     if (!n) n = bd_get_titles(bd_, TITLES_RELEVANT, 0);
     for (uint32_t i = 0; i < n; i++) {
@@ -115,4 +116,43 @@ void BdSource::loadDependentClips(BdTitle& t) {
         }
     }
     bd_free_mpls(pl);
+}
+
+// Discs may carry a small XML description with a proper title and cover thumbnails (BDMV/META/DL/bdmt_xxx.xml).
+void BdSource::loadMeta() {
+    static const char* langs[] = {"eng", "fra", "deu", "spa", "jpn"};
+    for (const char* lang : langs) {
+        std::string rel = std::string("BDMV/META/DL/bdmt_") + lang + ".xml";
+        void* data = nullptr; int64_t size = 0;
+        if (!bd_read_file(bd_, rel.c_str(), &data, &size) || !data) continue;
+        std::string xml((const char*)data, (size_t)size);
+        free(data);
+        size_t a = xml.find("<di:name>"), b = xml.find("</di:name>");
+        if (a != std::string::npos && b != std::string::npos && b > a + 9) {
+            std::string nm = xml.substr(a + 9, b - a - 9);
+            if (!nm.empty() && nm.size() < 200) name_ = nm;
+        }
+        // pick the largest thumbnail listed
+        std::string best; long bestArea = 0;
+        for (size_t p = xml.find("<di:thumbnail"); p != std::string::npos; p = xml.find("<di:thumbnail", p + 1)) {
+            size_t e = xml.find('>', p);
+            if (e == std::string::npos) break;
+            std::string tag = xml.substr(p, e - p);
+            size_t h1 = tag.find("href=\"");
+            if (h1 == std::string::npos) continue;
+            size_t h2 = tag.find('"', h1 + 6);
+            std::string href = tag.substr(h1 + 6, h2 - h1 - 6);
+            long w = 1, hgt = 1;
+            size_t s1 = tag.find("size=\"");
+            if (s1 != std::string::npos) sscanf(tag.c_str() + s1 + 6, "%ldx%ld", &w, &hgt);
+            if (w * hgt >= bestArea && href.find("..") == std::string::npos) { bestArea = w * hgt; best = href; }
+        }
+        if (!best.empty()) {
+            std::string img = "BDMV/META/DL/" + best;
+            void* d2 = nullptr; int64_t s2 = 0;
+            if (bd_read_file(bd_, img.c_str(), &d2, &s2) && d2 && s2 > 0 && s2 < 8 * 1024 * 1024) cover_.assign((uint8_t*)d2, (uint8_t*)d2 + s2);
+            free(d2);
+        }
+        return;
+    }
 }
