@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.10.2"
+private const val VERSION = "0.11.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -120,6 +120,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var thumbJob: Job? = null
     private var privFolders by mutableStateOf(setOf<String>())
     private var barNote by mutableStateOf<String?>(null)
+    private var gl: FileGl? = null                    // the app's own renderer for video files, when it is in use
+    private var fileApp by mutableStateOf(false)
+    private var domeMoved by mutableStateOf(false)
     private var lastScroll = 0L
     // video files (anything that isn't a disc image) play through the system decoders
     private var exo: ExoPlayer? = null
@@ -380,7 +383,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fileAudio.getOrNull(i)?.let { (g, t) -> x.trackSelectionParameters = x.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(g, t)).build() }
     }
 
-    private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU")
+    private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU", "Anaglyph")
 
     /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
     private fun resolvedLayout(): Int = if (fileLayout != 0) fileLayout else guessLayout(fileName, vidW, vidH, vidMv)
@@ -390,6 +393,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
         val shape = if (vidH > 0) vidW.toFloat() / vidH else 0f
         return when {
+            has("anaglyph") -> 9
             has("vr180", "180x180", "180", "180sbs", "3dh") -> if (has("ou", "tab", "3dv") || shape in 0.01f..1.2f) 8 else 7
             vidMv -> 6
             has("hsbs", "h-sbs", "half-sbs", "halfsbs") -> 3
@@ -409,18 +413,42 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val w = vidW.coerceAtLeast(1).toFloat(); val h = vidH.coerceAtLeast(1).toFloat()
         val auto = if (vidW == 0) 16f / 9f else when (l) { 2 -> (w / 2f) / h; 4 -> w / (h / 2f); else -> w / h }
         val asp = when (fileAspect) { 1 -> 16f / 9f; 2 -> 1.85f; 3 -> 2.39f; 4 -> 4f / 3f; else -> auto }
-        val mode = when (l) {
+        val dome = l == 7 || l == 8
+        val packed = l in 2..5 || dome
+        // first pass with the system's modes, so the screen knows what shape it is about to be
+        var mode = when (l) {
             2, 3, 7 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
             4, 5, 8 -> SurfaceEntity.StereoMode.TOP_BOTTOM
             6 -> if (settings.swapEyes != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
-        xr.setFormat(mode, asp, false, l == 7 || l == 8, settings.domeFov, settings.fisheye)
-        if (l == 7 || l == 8) stopFollowing(false)      // a dome doesn't do HUD follow
-        fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "")
+        xr.setFormat(mode, asp, false, dome, settings.domeFov, settings.fisheye)
+        val custom = xr.customShape(settings)
+        // The app's own renderer steps in where the system can't do the job: anaglyph, swapped eyes, and packed 3D on a
+        // curved sheet or custom dome (the system shows those with the eyes the wrong way round).
+        val app = vidW > 0 && l != 6 && when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || settings.swapEyes)) }
+        var px: androidx.xr.runtime.math.IntSize2d? = null
+        if (app) {
+            val g = gl ?: FileGl().takeIf { it.start() }?.also { gl = it }
+            if (g != null) {
+                val two = packed || l == 9
+                val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
+                g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
+                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness
+                mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
+                px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
+                g.redraw()
+            }
+        }
+        val g = gl?.takeIf { px != null }
+        if (g == null && gl != null) { x.clearVideoSurface(); gl?.release(); gl = null; xr.dispose() }
+        fileApp = g != null
+        xr.setFormat(mode, asp, false, dome, settings.domeFov, settings.fisheye, px)
+        if (dome) stopFollowing(false)      // a dome doesn't do HUD follow
+        fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "") + (if (g != null) " · app renderer" else "")
         if (screenReady && playingTitle != null) {
-            if (xr.needsRebuild(settings)) x.clearVideoSurface()
-            xr.layout(settings)?.let { x.setVideoSurface(it[0]) }
+            if (xr.needsRebuild(settings)) { x.clearVideoSurface(); g?.setOutput(null) }
+            xr.layout(settings)?.let { if (g != null) { g.setOutput(it[0]); x.setVideoSurface(g.input) } else x.setVideoSurface(it[0]) }
             xr.placeControls(controlsShown, drawerOpen)
         }
     }
@@ -473,7 +501,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             var waited = 0
             while (!xr.canShow3D() && waited < 40) { delay(100); waited++ }
             if (exo !== p) return@launch
-            try { xr.recenter(); screenReady = true; applyFileLayout() } catch (e: Throwable) { message = "Could not create the 3D screen: ${e.message}" }
+            try { xr.recenter(); screenReady = true; pushRender(); applyFileLayout() } catch (e: Throwable) { message = "Could not create the 3D screen: ${e.message}" }
             p.play(); isPlaying = true
         }
     }
@@ -487,8 +515,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     // ------------------------------------------------------------ playback
 
     private fun pushRender() {
-        if (engine == 0L) return
         val s = settings
+        exo?.volume = s.volume.coerceIn(0f, 1f)
+        if (engine == 0L) return
+        Native.setVolume(engine, s.volume)
         val swap = s.swapEyes != (s.curve >= 0.02f && xr.meshCurves)
         Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, swap, s.brightness, s.convergence / 100f,
             s.subDepth / 100f, s.subScale, s.subShift / 100f, s.zoom)
@@ -521,7 +551,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (decoderChanged && engine != 0L) { escalated = false; Native.setDecoderThreads(engine, if (n.decoder == 2) -1 else 0) }
         if (relayout && playingTitle != null) {
             val x = exo
-            if (x != null) { if (screenReady) { if (xr.needsRebuild(n)) x.clearVideoSurface(); xr.layout(n)?.let { x.setVideoSurface(it[0]) } } }
+            if (x != null) applyFileLayout()
             else {
                 if (xr.needsRebuild(n)) Native.setSurfaces(engine, null)     // release the old surfaces before they go away
                 xr.layout(n)?.let { Native.setSurfaces(engine, it) }
@@ -573,6 +603,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         pop = 0; xr.barExtra = 0
         saveResume()
         exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
+        gl?.release(); gl = null; fileApp = false; domeMoved = false
         if (engine != 0L) { Native.setPlaying(engine, false); Native.setSurfaces(engine, null) }
         xr.dispose()
         xr.restoreWindow()
@@ -685,6 +716,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 while (true) {
                     delay(250)
                     val x = exo
+                    domeMoved = xr.domeMode && xr.domeMoved
                     if (x != null) { positionMs = x.currentPosition; if (settings.showStats) { stats = "{}"; diag = xr.diagnostics() }; if (++tick % 40 == 0) saveResume(); continue }
                     if (engine == 0L) break
                     positionMs = Native.position(engine)
@@ -995,6 +1027,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
+            Text("Video file renderer", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0 to "Auto", 1 to "System", 2 to "App").forEach { (v, n) -> Pill(n, s.fileRenderer == v) { applySettings(s.copy(fileRenderer = v)) } }
+            }
+            Text("System sends the decoder straight to the screen. App redraws every frame itself, which is what allows anaglyph, swapped eyes, brightness and correct 3D on a curved screen. Auto only uses App where it's needed. If files look wrong, try System.", color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             Text("Decoder", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(0 to "Auto", 1 to "Single thread", 2 to "Multi-thread").forEach { (v, n) -> Pill(n, s.decoder == v) { applySettings(s.copy(decoder = v)) } }
@@ -1040,15 +1077,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** A small slider that floats just above the seek bar, for the two things worth changing mid-movie. */
     @Composable
     private fun PopRow(k: Skin) {
-        val curve = pop == 1
-        val v = if (curve) settings.curve else settings.roomDim
+        val curve = pop == 1; val vol = pop == 3
+        val v = if (curve) settings.curve else if (vol) settings.volume else settings.roomDim
         Row(Modifier.fillMaxWidth(0.5f).fillMaxHeight(0.88f).skinPanel(k, if (k === Skins[0]) 24.dp else k.radius).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
-                Icon(if (curve) Ic.curve else Ic.dim, null, tint = k.fg, modifier = Modifier.size(20.dp))
-                Text(if (curve) "Curve" else "Dim surroundings", Modifier.padding(start = 8.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
-                Slider(value = v, onValueChange = { popTouch++; applySettings(if (curve) settings.copy(curve = if (it < 0.03f) 0f else it) else settings.copy(roomDim = it), true) },
+                Icon(if (curve) Ic.curve else if (vol) Ic.volume else Ic.dim, null, tint = k.fg, modifier = Modifier.size(20.dp))
+                Text(if (curve) "Curve" else if (vol) "Volume" else "Dim surroundings", Modifier.padding(start = 8.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
+                Slider(value = v, onValueChange = { popTouch++; if (vol) applySettings(settings.copy(volume = it)) else applySettings(if (curve) settings.copy(curve = if (it < 0.03f) 0f else it) else settings.copy(roomDim = it), true) },
                     onValueChangeFinished = { xr.placeControls(controlsShown, drawerOpen) }, modifier = Modifier.weight(1f).height(34.dp).padding(horizontal = 12.dp))
-                Text(if (curve && v < 0.02f) "Flat" else if (!curve && v < 0.02f) "Off" else "%d%%".format((v * 100).toInt()), Modifier.width(48.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
+                Text(if (curve && v < 0.02f) "Flat" else if (vol && v < 0.01f) "Mute" else if (!curve && !vol && v < 0.02f) "Off" else "%d%%".format((v * 100).toInt()), Modifier.width(48.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
                 Text("✕", Modifier.clickable { showPop(0) }.padding(8.dp), color = k.fg, fontSize = 15.sp)
             }
         }
@@ -1074,12 +1111,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Time(t.durationMs)
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 IconBtn(Ic.center, "Recenter: carry the screen with your view, pinch anywhere to drop it", role = if (gazing) ON else NORMAL) { toggleGaze() }
                                 IconBtn(Ic.curve, "Curve", role = if (pop == 1 || settings.curve >= 0.02f) ON else NORMAL) { showPop(if (pop == 1) 0 else 1) }
                                 IconBtn(Ic.dim, "Dim surroundings", role = if (pop == 2 || settings.roomDim >= 0.02f) ON else NORMAL) { showPop(if (pop == 2) 0 else 2) }
                                 IconBtn(Ic.follow, "Follow: keeps its spot in your view", role = if (following) ON else NORMAL) { if (following) stopFollowing() else startFollowing() }
                                 IconBtn(Ic.lock, "Lock hand controls") { lockNow() }
+                                if (domeMoved) IconBtn(Ic.resetView, "Reset view", role = ON) { xr.resetDome(); domeMoved = false }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (k.topSeek) Time(positionMs)
@@ -1090,7 +1128,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 IconBtn(Ic.next, "Next chapter", 46.dp, if (console || k.orb) GHOST else NORMAL) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
                                 if (k.topSeek) Time(t.durationMs)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                IconBtn(Ic.volume, "Volume", role = if (pop == 3) ON else NORMAL) { showPop(if (pop == 3) 0 else 3) }
                                 Box {
                                     IconBtn(Ic.audio, "Audio track") { audioMenu = true }
                                     DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
@@ -1178,10 +1217,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Word(if (settings.roomDim < 0.02f) "DIM OFF" else "DIM %d%%".format((settings.roomDim * 100).toInt()), if (pop == 2) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 2) 0 else 2) }
                         Word("FOLLOW", if (following) Color.White else Color(0xFFAAB3C0)) { if (following) stopFollowing() else startFollowing() }
                         Word("LOCK") { lockNow() }
+                        if (domeMoved) Word("RESET VIEW", Color.White) { xr.resetDome(); domeMoved = false }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Word("VOL %d%%".format((settings.volume * 100).toInt()), if (pop == 3) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 3) 0 else 3) }
                         Box {
-                            Word(t.audio.getOrNull(audioIdx)?.lang?.uppercase()?.ifBlank { "AUDIO" } ?: "AUDIO") { audioMenu = true }
+                            Word("TRACK " + (t.audio.getOrNull(audioIdx)?.lang?.uppercase()?.ifBlank { "1" } ?: "1")) { audioMenu = true }
                             DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
                                 t.audio.forEachIndexed { i, a -> DropdownMenuItem(text = { Text((if (i == audioIdx) "● " else "") + a.label) }, onClick = { audioMenu = false; pbAudio(i) }) }
                             }
@@ -1251,7 +1292,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                     Text("Shape", fontSize = 13.sp, color = skin.text)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Auto", "16:9", "1.85", "2.39", "4:3").forEachIndexed { v, n -> Pill(n, fileAspect == v) { fileAspect = v; applyFileLayout() } } }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes (MV-HEVC)", s.swapEyes) { applySettings(s.copy(swapEyes = !s.swapEyes)); applyFileLayout() } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes", s.swapEyes) { applySettings(s.copy(swapEyes = !s.swapEyes)); applyFileLayout() } }
+                    if (fileApp) Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt()), true) { s.copy(brightness = it) }
                     Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 } else {
                 Text("Picture", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -1291,7 +1333,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun StatsBlock() {
         val o = try { JSONObject(stats.ifBlank { "{}" }) } catch (e: Exception) { JSONObject() }
         val ms = o.optDouble("decodeMs", 0.0)
-        val head = if (fileMode) "file · $fileInfo · system decoder"
+        val head = if (fileMode) "file · $fileInfo · " + (gl?.let { "app renderer, ${it.frames} frames " + it.error } ?: "system renderer")
             else "%dx%d %s · decode %.1f ms (needs < 41.7) · shown %d · late %d · stalls %d · errors %d · audio gaps %d · %s\n%s".format(
                 o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
                 o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread", o.optString("gl"))

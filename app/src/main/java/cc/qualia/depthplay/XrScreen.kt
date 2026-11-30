@@ -86,7 +86,12 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     /** How the incoming video is packed and what shape it is. Discs are always side by side at 16:9. */
     private var dome = false                        // VR180: the picture wraps a half sphere around the viewer
     private var domeFov = 180f; private var fisheye = false
-    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean, isDome: Boolean = false, fov: Float = 180f, fish: Boolean = false) {
+    /** Pixel size the screen's surface should have when the app draws into it itself; null lets the decoder decide. */
+    private var surfacePx: IntSize2d? = null; private var builtPx: IntSize2d? = null
+    /** True when the picture is on a shape the app built itself (curved sheet, custom dome): the system shows those with the eyes swapped. */
+    fun customShape(st: Settings): Boolean = kindFor(st) == 2 || kindFor(st) == 4
+    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean, isDome: Boolean = false, fov: Float = 180f, fish: Boolean = false, px: IntSize2d? = null) {
+        surfacePx = px
         stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc; dome = isDome; domeFov = fov.coerceIn(90f, 360f); fisheye = fish
     }
 
@@ -261,7 +266,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
     /** True when the next layout has to replace the surfaces (flat, strips and mesh are different builds). */
-    fun needsRebuild(st: Settings): Boolean = root == null || builtKind != kindFor(st)
+    fun needsRebuild(st: Settings): Boolean = root == null || builtKind != kindFor(st) || builtPx != surfacePx
 
     private fun floats(n: Int) = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
@@ -329,7 +334,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         val w = st.width; val h = w / aspect
         var created: Array<Surface>? = null
         var kind = kindFor(st)
-        if (root == null || builtKind != kind) {
+        if (root == null || builtKind != kind || builtPx != surfacePx) {
             dispose()
             root = Entity.create(s, "screen", Pose(centre(st), facing()))
             // Without a parent the entity is not part of the scene and nothing under it is drawn.
@@ -344,10 +349,11 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 val e = SurfaceEntity.create(s, Pose.Identity, shape, stereo)
                 e.parent = root
                 if (disc) try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
+                else surfacePx?.let { px -> try { e.setSurfacePixelDimensions(px) } catch (t: Throwable) { note("pixel dims: $t") } }
                 try { e.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) }) } catch (t: Throwable) { note("interactable: $t") }
                 e
             }
-            builtKind = kind
+            builtKind = kind; builtPx = surfacePx
             domeKey = if (kind == 4) "$domeFov/$fisheye/${st.meshVariant}" else ""
             created = facets.map { it.getSurface() }.toTypedArray()
         }

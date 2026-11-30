@@ -255,7 +255,7 @@ std::shared_ptr<SubPicture> Player::subtitleNow() {
     return (best && !best->rects.empty()) ? best : nullptr;
 }
 
-void Player::pullAudio(float* out, int frames, double latencySec) {
+void Player::pullAudioRaw(float* out, int frames, double latencySec) {
     memset(out, 0, sizeof(float) * 2 * (size_t)frames);
     std::lock_guard<std::mutex> l(m_);
     if (!playing_ || !clockRun_ || clockSerial_ != serial_) return;
@@ -802,6 +802,7 @@ void Player::audioLoop() {
             pkt->data = inbuf.data(); pkt->size = left; pkt->pts = pts;
             if (avcodec_send_packet(ctx, pkt) >= 0) ok = output();
         } else {
+            int idle = 0;
             while (left > 0 && ok) {
                 uint8_t* od = nullptr; int os = 0;
                 int used = av_parser_parse2(parser, ctx, &od, &os, in, left, pts, AV_NOPTS_VALUE, 0);
@@ -811,7 +812,9 @@ void Player::audioLoop() {
                     pkt->data = od; pkt->size = os; pkt->pts = parser->pts;
                     if (avcodec_send_packet(ctx, pkt) >= 0) ok = output();
                 }
-                if (!used && !os) break;
+                // TrueHD's parser says "used nothing, made nothing" once, right when it locks on, and wants the same bytes again.
+                // Only a second empty answer in a row means it is stuck.
+                if (!used && !os) { if (++idle > 1) break; } else idle = 0;
             }
         }
     }

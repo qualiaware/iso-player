@@ -55,17 +55,19 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Subtitle delay
 - Left hand pinch for follow, turning and zooming VR video, scroll gestures on the bar (0.10.2)
 
+## Done in 0.11.0
+
+- The app's own renderer for video files: correct eyes on curved screens and VR domes, swap eyes, anaglyph, brightness
+- Volume slider, reset view button for VR
+- TrueHD silence fix, dialogue fix for 5.1 files
+
 ## Next
 
 - **More subtitles.** Load an .srt next to the file, then search online for one (OpenSubtitles style) from inside the player. This needs text subtitles for video files first, which is the item below.
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
-- **Video files through the app's own renderer.** Right now files go straight from the system decoder to the screen, so the app can't touch the picture. Running them through the renderer the discs use unlocks the next four items in one go:
-  - Subtitles, brightness and the pointer for video files, the way discs have them
-  - Anaglyph (red/cyan) files, split back into two eyes
-  - Correct eye order for side-by-side and over-under files on a curved screen or VR dome
-  - Swap eyes for any file
-- A frame grab as the thumbnail for discs that don't carry cover art.
+- Subtitles and the pointer for video files, now that they can go through the app's renderer.
+- HDR through the app renderer.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.

@@ -76,14 +76,14 @@ FN(jint, ffaDecode)(JNIEnv* env, jobject, jlong h, jobject jin, jint offset, jin
         a->pkt->data = a->in.data(); a->pkt->size = size;
         if (avcodec_send_packet(a->ctx, a->pkt) >= 0) drain(a, out, cap, written);
     } else {
-        const uint8_t* p = a->in.data(); int left = size;
+        const uint8_t* p = a->in.data(); int left = size; int idle = 0;
         while (left > 0) {
             uint8_t* od = nullptr; int os = 0;
             int used = av_parser_parse2(a->parser, a->ctx, &od, &os, p, left, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
             if (used < 0) break;
             p += used; left -= used;
             if (os > 0) { a->pkt->data = od; a->pkt->size = os; if (avcodec_send_packet(a->ctx, a->pkt) >= 0) drain(a, out, cap, written); }
-            if (!used && !os) break;
+            if (!used && !os) { if (++idle > 1) break; } else idle = 0;     // the parser asks for the same bytes again once when it locks on
         }
     }
     return written;

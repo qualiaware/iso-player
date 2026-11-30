@@ -24,6 +24,7 @@ object Native {
     external fun setRenderParams(h: Long, mode: Int, swap: Boolean, brightness: Float, convergence: Float,
                                  subDepth: Float, subScale: Float, subShiftY: Float, zoom: Float)
     external fun setSubDelay(h: Long, ms: Int)
+    external fun setVolume(h: Long, v: Float)
     external fun ffaCreate(codec: String): Long
     external fun ffaDecode(h: Long, input: java.nio.ByteBuffer, offset: Int, size: Int, out: java.nio.ByteBuffer): Int
     external fun ffaRate(h: Long): Int

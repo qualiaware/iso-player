@@ -57,6 +57,7 @@ public:
     void seekMs(int64_t ms);
     void setAudioTrack(int idx);
     void setSubTrack(int idx);          // -1 = off
+    std::atomic<float> gain_{1.f};
     void setSubDelayMs(int ms) { subDelay90_ = (int64_t)ms * 90; }   // + shows subtitles later
     void setDecoderThreads(int n) { decThreads_ = n; }   // 0 = single thread, -1 = auto
     int64_t positionMs();
@@ -71,7 +72,13 @@ public:
     std::shared_ptr<SubPicture> subtitleNow();
 
     // Audio sink side: fill interleaved stereo float at 48 kHz. latencySec = time until these samples are heard.
-    void pullAudio(float* out, int frames, double latencySec);
+    void setVolume(float v) { gain_ = v < 0 ? 0 : v; }
+    void pullAudio(float* out, int frames, double latencySec) {
+        pullAudioRaw(out, frames, latencySec);
+        float g = gain_;
+        if (g != 1.f) for (int i = 0; i < frames * 2; i++) { float x = out[i] * g; out[i] = x > 1.f ? 1.f : x < -1.f ? -1.f : x; }
+    }
+    void pullAudioRaw(float* out, int frames, double latencySec);
 
     // Test hook: no clock, frames are handed out as fast as they decode and audio is discarded.
     void setFreeRun(bool f) { freeRun_ = f; }

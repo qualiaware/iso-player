@@ -68,11 +68,34 @@ class FfAudioRenderer(handler: Handler?, listener: AudioRendererEventListener?, 
         Format.Builder().setSampleMimeType(MimeTypes.AUDIO_RAW).setChannelCount(2).setSampleRate(decoder.rate).setPcmEncoding(C.ENCODING_PCM_16BIT).build()
 }
 
-/** The usual renderers, with the software audio decoder as the fallback after the system's own. */
+/**
+ * The app's own decoder goes first for Dolby and DTS, so those are always mixed down to stereo properly (dialogue included)
+ * whatever the device's decoders would have done. Everything else is decoded by the system, and anything with more than
+ * two channels is mixed down before it reaches the speakers.
+ */
 class PlayerRenderers(context: Context) : DefaultRenderersFactory(context) {
     override fun buildAudioRenderers(context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector, enableDecoderFallback: Boolean,
                                      audioSink: AudioSink, eventHandler: Handler, eventListener: AudioRendererEventListener, out: ArrayList<Renderer>) {
-        super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out)
         out.add(FfAudioRenderer(eventHandler, eventListener, audioSink))
+        super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out)
+    }
+
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
+        // Which speaker each channel is, in Android's order, for 1 to 8 channels: L R C LFE and the backs and sides.
+        val c = 0.5f; val s = 0.5f; val m = 0.7f
+        fun mat(n: Int, vararg rows: Pair<Float, Float>) = androidx.media3.common.audio.ChannelMixingMatrix(n, 2, rows.flatMap { listOf(it.first, it.second) }.toFloatArray())
+        val l = m to 0f; val r = 0f to m; val ctr = c to c; val lfe = 0f to 0f; val bl = s to 0f; val br = 0f to s; val bc = s * 0.7f to s * 0.7f
+        val mix = androidx.media3.common.audio.ChannelMixingAudioProcessor()
+        try {
+            mix.putChannelMixingMatrix(mat(1, 1f to 1f))
+            mix.putChannelMixingMatrix(mat(2, 1f to 0f, 0f to 1f))
+            mix.putChannelMixingMatrix(mat(3, l, r, ctr))
+            mix.putChannelMixingMatrix(mat(4, l, r, bl, br))
+            mix.putChannelMixingMatrix(mat(5, l, r, ctr, bl, br))
+            mix.putChannelMixingMatrix(mat(6, l, r, ctr, lfe, bl, br))
+            mix.putChannelMixingMatrix(mat(7, l, r, ctr, lfe, bc, bl, br))
+            mix.putChannelMixingMatrix(mat(8, l, r, ctr, lfe, bl, br, bl, br))
+        } catch (t: Throwable) { return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)!! }
+        return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf<androidx.media3.common.audio.AudioProcessor>(mix)).build()
     }
 }
