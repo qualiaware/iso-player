@@ -244,7 +244,7 @@ std::shared_ptr<VideoFrame> Player::frameForDisplay(int64_t& waitUs) {
 std::shared_ptr<SubPicture> Player::subtitleNow() {
     std::lock_guard<std::mutex> l(m_);
     if (clockSerial_ != serial_ && !freeRun_) return nullptr;
-    double now = freeRun_ ? (shown_ ? (double)shown_->pts : 0.0) : clockNow();
+    double now = (freeRun_ ? (shown_ ? (double)shown_->pts : 0.0) : clockNow()) - (double)subDelay90_.load();
     std::shared_ptr<SubPicture> best;
     for (auto& s : subs_) {
         if (s->serial != serial_) continue;

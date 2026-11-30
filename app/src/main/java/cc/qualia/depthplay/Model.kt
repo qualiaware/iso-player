@@ -30,6 +30,18 @@ fun parseDisc(json: String): Disc {
     return Disc(o.optString("name"), o.optInt("main", 0), titles)
 }
 
+/** What a library entry is, going by its name: 0 disc image, 1 VR video, 2 3D video, 3 ordinary video. */
+fun kindOf(name: String): Int {
+    val n = name.lowercase()
+    fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
+    return when {
+        n.endsWith(".iso") -> 0
+        has("vr", "vr180", "180", "360", "180x180", "3dh", "fisheye") -> 1
+        has("3d", "sbs", "hsbs", "fsbs", "h-sbs", "ou", "hou", "tab", "mvc", "spatial", "mv-hevc", "mvhevc") -> 2
+        else -> 3
+    }
+}
+
 fun fmtTime(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
     return "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60)
@@ -59,6 +71,11 @@ data class Settings(
     val barStyle: Int = 0,           // 0 console strip, 1 timeline, 2.. skins
     val themeMenus: Boolean = true,
     val meshVariant: Int = 0,
+    val sortBy: Int = 0,             // 0 recently watched, 1 name, 2 type
+    val showMask: Int = 15,          // which kinds are listed: 1 discs, 2 VR, 4 3D files, 8 2D files
+    val subDelay: Float = 0f,        // seconds, + shows subtitles later
+    val domeFov: Float = 180f, val fisheye: Boolean = false,
+    val hudSet: Boolean = false, val hudX: Float = 0f, val hudY: Float = 0f, val hudZ: Float = -1f, val hudDist: Float = 2f, val hudWidth: Float = 1.6f,
 )
 
 class Store(private val ctx: Context) {
@@ -77,7 +94,10 @@ class Store(private val ctx: Context) {
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
                 o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
-                o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0))
+                o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
+                o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false),
+                o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
+                o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
         } catch (e: Exception) { Settings() }
     }
 
@@ -87,6 +107,8 @@ class Store(private val ctx: Context) {
             .put("height", s.height.toDouble()).put("curveAmt", s.curve.toDouble()).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
             .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
+            .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye)
+            .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
         p.edit().putString("settings", o.toString()).apply()
     }
 
@@ -104,6 +126,11 @@ class Store(private val ctx: Context) {
         list.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
         p.edit().putString("recents", a.toString()).apply()
     }
+
+    /** Things taken off the library, and things kept on the private shelf. Both are just lists of files; nothing is locked away. */
+    fun set(key: String): Set<String> = p.getStringSet(key, emptySet())?.toSet() ?: emptySet()
+    fun putSet(key: String, v: Set<String>) { p.edit().putStringSet(key, v).apply() }
+    fun noCover(uri: String): java.io.File = java.io.File(coverFile(uri).path + ".none")
 
     /** Folders the library scans for .iso files (tree URIs the user picked). */
     fun folders(): List<String> = try { val a = JSONArray(p.getString("folders", "[]")); (0 until a.length()).map { a.getString(it) } } catch (e: Exception) { emptyList() }

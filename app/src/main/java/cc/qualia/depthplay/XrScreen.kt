@@ -67,7 +67,27 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     /** How the incoming video is packed and what shape it is. Discs are always side by side at 16:9. */
     private var dome = false                        // VR180: the picture wraps a half sphere around the viewer
-    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean, isDome: Boolean = false) { stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc; dome = isDome }
+    private var domeFov = 180f; private var fisheye = false
+    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean, isDome: Boolean = false, fov: Float = 180f, fish: Boolean = false) {
+        stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc; dome = isDome; domeFov = fov.coerceIn(90f, 360f); fisheye = fish
+    }
+
+    /** Where the viewer and the screen are, so a mode that moves the screen can put it back afterwards. */
+    class Place(val head: Vector3, val forward: Vector3)
+    fun place() = Place(head, forward)
+    fun restore(p: Place) { head = p.head; forward = p.forward; haveAnchor = true }
+    val hudDirection: Vector3 get() = hudDir
+
+    /** One step of "stick to my gaze": the screen eases toward wherever the viewer is looking. */
+    fun gazeStep(): Boolean {
+        val p = headPose() ?: return false
+        val f = p.forward; if (f.length < 0.5f) return false
+        head = head + (p.translation - head) * 0.35f
+        forward = (forward * 0.7f + f.toNormalized() * 0.3f).toNormalized().let { Vector3(it.x, it.y.coerceIn(-0.94f, 0.94f), it.z).toNormalized() }
+        haveAnchor = true
+        return true
+    }
+
     val domeMode: Boolean get() = dome
     /** True when a curved screen is drawn as one mesh. The system hands that mesh the two eyes the other way round. */
     val meshCurves: Boolean get() = meshOk
@@ -75,7 +95,13 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     // ---- follow: the screen keeps its place in the viewer's field of view, catching up smoothly
     private var hudDir = Vector3(0f, 0f, -1f)       // where the screen sits, in the head's own axes
     private var chasing = false
-    fun beginFollow() { val p = headPose(); hudDir = if (p != null) (p.rotation.inverse * forward).toNormalized() else Vector3(0f, 0f, -1f); chasing = false }
+    /** dir: a remembered spot in the viewer's field of view to jump to; null keeps the screen where it is now. */
+    fun beginFollow(dir: Vector3? = null) {
+        val p = headPose()
+        if (dir != null && dir.length > 0.5f && p != null) { hudDir = dir.toNormalized(); head = p.translation; forward = (p.rotation * hudDir).toNormalized() }
+        else hudDir = if (p != null) (p.rotation.inverse * forward).toNormalized() else Vector3(0f, 0f, -1f)
+        chasing = false
+    }
     /** One step of following. Returns true when the screen moved and needs laying out again. */
     fun followStep(): Boolean {
         val p = headPose() ?: return false
@@ -171,7 +197,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
 
     private var meshOk = true
-    private fun kindFor(st: Settings) = if (dome) 3 else if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
+    private fun kindFor(st: Settings) = if (dome) (if (domeFov == 180f && !fisheye) 3 else 4) else if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
     // Curve is the angle the picture wraps through, up to about 100 degrees at full.
     private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
@@ -180,31 +206,66 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     private fun floats(n: Int) = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    // One smooth curved sheet. Texture coordinates address the whole side-by-side picture: left eye uses the left half.
-    // variant bit 0: texture coordinates are per eye (0..1) instead of across the whole side-by-side picture.
-    // variant bit 1: v runs bottom-up. Which one the system expects isn't documented, so all four can be tried.
-    private fun curvedMesh(w: Float, h: Float, radius: Float, variant: Int): SurfaceEntity.Shape {
-        val cols = 48
-        val theta = w / radius
-        fun eye(u0: Float): SurfaceEntity.Shape.TriangleMesh {
-            val pos = floats((cols + 1) * 2 * 3); val uv = floats((cols + 1) * 2 * 2)
-            val idx = ByteBuffer.allocateDirect(cols * 12 * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
-            for (i in 0..cols) {
-                val s = i / cols.toFloat(); val phi = (s - 0.5f) * theta
-                for (row in 0..1) {
-                    pos.put(radius * sin(phi)); pos.put(if (row == 0) h / 2f else -h / 2f); pos.put(radius - radius * cos(phi))
-                    // per-eye coordinates, origin at the bottom right as the system lays the picture onto a custom mesh
-                    uv.put(if (variant == 0) 1f - s else s); uv.put(1f - row)
-                }
+    // Texture coordinates for a custom mesh. s runs left to right and t top to bottom across one eye's picture.
+    // The system lays the picture onto a custom mesh flipped both ways and with the two halves of a packed frame
+    // the other way round. Discs get the halves fixed when the frame is drawn; for packed files the coordinates
+    // reach across into the other half instead.
+    private fun uvFor(s: Float, t: Float, right: Boolean, st: Settings): Pair<Float, Float> {
+        val sbs = stereo == SurfaceEntity.StereoMode.SIDE_BY_SIDE; val tb = stereo == SurfaceEntity.StereoMode.TOP_BOTTOM
+        if (disc) return (if (st.meshVariant != 0) s else 1f - s) to (1f - t)
+        if (st.meshVariant != 0 || !(sbs || tb)) return (1f - s) to (1f - t)
+        return if (sbs) (if (right) -s else 2f - s) to (1f - t) else (1f - s) to (if (right) -t else 2f - t)
+    }
+
+    // A sheet of nu by nv cells; at(a, b) gives position x, y, z and picture s, t for a and b in 0..1.
+    private fun gridMesh(nu: Int, nv: Int, st: Settings, at: (Float, Float) -> FloatArray): SurfaceEntity.Shape {
+        fun eye(right: Boolean): SurfaceEntity.Shape.TriangleMesh {
+            val pos = floats((nu + 1) * (nv + 1) * 3); val uv = floats((nu + 1) * (nv + 1) * 2)
+            val idx = ByteBuffer.allocateDirect(nu * nv * 12 * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
+            for (i in 0..nu) for (j in 0..nv) {
+                val v = at(i / nu.toFloat(), j / nv.toFloat())
+                pos.put(v[0]); pos.put(v[1]); pos.put(v[2])
+                val (tu, tv) = uvFor(v[3], v[4], right, st); uv.put(tu); uv.put(tv)
             }
-            for (i in 0 until cols) {
-                val a = i * 2; val b = a + 1; val c = a + 2; val d = a + 3
+            for (i in 0 until nu) for (j in 0 until nv) {
+                val a = i * (nv + 1) + j; val b = a + 1; val c = a + nv + 1; val d = c + 1
                 intArrayOf(a, b, c, c, b, d, a, c, b, c, d, b).forEach { idx.put(it) }     // both windings: visible from either side
             }
             pos.rewind(); uv.rewind(); idx.rewind()
             return SurfaceEntity.Shape.TriangleMesh(pos, uv, idx)
         }
-        return SurfaceEntity.Shape.CustomMesh(eye(0f), eye(0.5f))
+        return SurfaceEntity.Shape.CustomMesh(eye(false), eye(true))
+    }
+
+    // One smooth curved sheet.
+    private fun curvedMesh(w: Float, h: Float, radius: Float, st: Settings): SurfaceEntity.Shape {
+        val theta = w / radius
+        return gridMesh(48, 1, st) { a, b -> val phi = (a - 0.5f) * theta; floatArrayOf(radius * sin(phi), (0.5f - b) * h, radius - radius * cos(phi), a, b) }
+    }
+
+    // A dome around the viewer for VR video, opening forward. Equirectangular by default, or a fisheye circle.
+    private fun domeMesh(st: Settings): SurfaceEntity.Shape {
+        val r = DOME_RADIUS; val half = Math.toRadians(domeFov / 2.0).toFloat()
+        return if (fisheye) gridMesh(48, 24, st) { a, b ->
+            val phi = a * 2f * Math.PI.toFloat(); val th = b * half
+            floatArrayOf(r * sin(th) * cos(phi), r * sin(th) * sin(phi), -r * cos(th), 0.5f + 0.5f * b * cos(phi), 0.5f - 0.5f * b * sin(phi))
+        } else gridMesh(64, 32, st) { a, b ->
+            val lon = (a - 0.5f) * 2f * half; val lat = (0.5f - b) * Math.PI.toFloat()
+            floatArrayOf(r * sin(lon) * cos(lat), r * sin(lat), -r * cos(lon) * cos(lat), a, b)
+        }
+    }
+
+    // A curved sheet or custom dome doesn't receive pointer events, so an unseen flat one behind it takes them.
+    private fun ensureProxy(s: Session, size: FloatSize2d, z: Float) {
+        try {
+            val p = proxy ?: SurfaceEntity.create(s, Pose.Identity, SurfaceEntity.Shape.Quad(size), SurfaceEntity.StereoMode.MONO).also {
+                it.parent = root
+                it.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) })
+                proxy = it
+            }
+            p.shape = SurfaceEntity.Shape.Quad(size)
+            p.setPose(Pose(Vector3(0f, 0f, z), Quaternion.Identity))
+        } catch (t: Throwable) { note("proxy: $t") }
     }
 
     /** Creates or re-shapes the screen. Returns new surfaces when they had to be rebuilt, else null. */
@@ -222,11 +283,11 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { root?.parent = s.scene.activitySpace } catch (t: Throwable) { note("parent: $t") }
             var shapes: List<SurfaceEntity.Shape>? = null
             if (kind == 2) {
-                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st.meshVariant)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
+                try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
             }
             val k = if (kind == 1) FACETS else 1
             facets = (0 until k).map { i ->
-                val shape = if (kind == 3) SurfaceEntity.Shape.Hemisphere(DOME_RADIUS) else shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
+                val shape = if (kind == 3) SurfaceEntity.Shape.Hemisphere(DOME_RADIUS) else if (kind == 4) domeMesh(st) else shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
                 val e = SurfaceEntity.create(s, Pose.Identity, shape, stereo)
                 e.parent = root
                 if (disc) try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
@@ -239,25 +300,19 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         root?.setPose(Pose(centre(st), facing()))
         facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
-        if (builtKind == 3) root?.setPose(Pose(head, facing()))      // the dome is centred on the viewer
-        if (builtKind != 2) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
+        if (builtKind >= 3) root?.setPose(Pose(head, facing()))      // the dome is centred on the viewer
+        if (builtKind != 2 && builtKind != 4) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
         when (builtKind) {
             3 -> { }
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
+            4 -> {
+                try { facets[0].shape = domeMesh(st) } catch (t: Throwable) { note("dome: $t") }
+                ensureProxy(s, FloatSize2d(80f, 80f), -(DOME_RADIUS + 0.5f))
+            }
             2 -> {
-                try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
-                // A curved sheet doesn't receive pointer events, so a flat one sits just behind it, hidden by it, and takes them.
-                try {
-                    val r = radiusFor(st); val chord = 2f * r * sin((w / r) / 2f)
-                    val size = FloatSize2d(chord * 0.96f, h * 0.96f)
-                    val p = proxy ?: SurfaceEntity.create(s, Pose.Identity, SurfaceEntity.Shape.Quad(size), SurfaceEntity.StereoMode.MONO).also {
-                        it.parent = root
-                        it.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) })
-                        proxy = it
-                    }
-                    p.shape = SurfaceEntity.Shape.Quad(size)
-                    p.setPose(Pose(Vector3(0f, 0f, -0.03f), Quaternion.Identity))
-                } catch (t: Throwable) { note("proxy: $t") }
+                try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st) } catch (t: Throwable) { note("mesh: $t") }
+                val r = radiusFor(st); val chord = 2f * r * sin((w / r) / 2f)
+                ensureProxy(s, FloatSize2d(chord * 0.96f, h * 0.96f), -0.03f)
             }
             else -> {
                 val radius = radiusFor(st)
@@ -348,7 +403,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             InputEvent.Action.DOWN -> {
                 ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
                 if (events.locked()) startHold(ev, st)
-                else if (ptrs.size == 2 && st.easyControls) {
+                else if (ptrs.size == 2 && st.easyControls && !dome) {
                     val l = ptrs.values.toList()
                     resizeSep0 = angle(l[0].dir0, l[1].dir0).coerceAtLeast(1f); resizeW0 = st.width
                     l.forEach { it.moved = true; it.dragging = false }
@@ -359,7 +414,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 if (!p.moved && angle(ev.direction, p.dir0) > 2.5f) {
                     p.moved = true
                     if (!events.locked()) cancelHold()      // while locked the hold keeps counting even if the hand drifts
-                    if (!events.locked() && st.easyControls && ptrs.size == 1) {
+                    if (!events.locked() && st.easyControls && ptrs.size == 1 && !dome) {
                         // Grab: from here the screen centre rides on the pointing ray at the distance it was grabbed.
                         val c = centre(st)
                         p.dragging = true; p.grabDist = (c - ev.origin).length
@@ -497,6 +552,8 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     // ------------------------------------------------------------------ the control bar (the app's own window)
 
     private var mPerPx = 0f
+    /** Extra pixels of window above the bar, for a small slider that pops up over the seek bar. */
+    var barExtra = 0
     private var drawerPanel: PanelEntity? = null
 
     /** Gives the settings drawer its own panel so it can be angled toward the viewer. False means it stays inside the bar's window. */
@@ -528,13 +585,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val dp = drawerPanel
             if (!shown) {
                 panel.setAlpha(0f)
-                panel.setPose(Pose(centre(st) + forward * 0.6f, facing()))
+                // parked out of reach: behind the picture, or outside the dome, so it can't swallow a tap meant for the video
+                panel.setPose(Pose(if (dome) head + forward * (DOME_RADIUS + 1.5f) else centre(st) + forward * 0.6f, facing()))
                 dp?.setEnabled(false)
                 return
             }
             if (mPerPx == 0f) { val px = panel.sizeInPixels; mPerPx = if (px.width > 0) panel.size.width / px.width else 0.0007f }
             val wPx = if (drawer && dp == null) BAR_W + DRAWER_W else BAR_W
-            val hPx = if (drawer && dp == null) DRAWER_H else BAR_H
+            val hPx = if (drawer && dp == null) DRAWER_H else BAR_H + barExtra
             val cur = panel.sizeInPixels
             if (cur.width != wPx || cur.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
             if (!haveAnchor) recenter()
@@ -545,7 +603,9 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -12f)
             val h = st.width / aspect
             val barCentre = centre(st) - upDir() * (h / 2f + 0.02f * st.width + BAR_H * u / 2f) - forward * 0.08f
-            val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) - (q * Vector3(0f, 1f, 0f)) * ((hPx - BAR_H) / 2f * u)
+            // an in-window drawer grows down and to the right; the pop-up row grows up, so the buttons never move under the pointer
+            val grow = if (drawer && dp == null) -(hPx - BAR_H) / 2f * u else barExtra / 2f * u
+            val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) + (q * Vector3(0f, 1f, 0f)) * grow
             panel.setPose(Pose(pos, q))
             panel.setAlpha(1f)
             if (dp != null) {
@@ -589,7 +649,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             sb.append("\nbar: %.2fx%.2f m · %dx%d px".format(panel.size.width, panel.size.height, panel.sizeInPixels.width, panel.sizeInPixels.height))
             val r = root
             if (r == null) sb.append("\nscreen: not created") else
-                sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh", "dome")[builtKind.coerceIn(0, 3)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
+                sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh", "dome", "dome mesh")[builtKind.coerceIn(0, 4)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
         } catch (t: Throwable) { sb.append("\ndiag error: ").append(t.toString().take(100)) }
         sb.append("\ninput: hover $nHover · move $nMove · down $nDown · last $lastUv")
         if (notes.isNotEmpty()) sb.append("\nnotes: ").append(notes.joinToString(" | "))
@@ -616,5 +676,6 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         const val BAR_W = 1760; const val BAR_H = 330
         const val DRAWER_W = 620; const val DRAWER_H = 980
         const val DRAWER_ANGLE = 32f
+        const val POP_H = 124
     }
 }

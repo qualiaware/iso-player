@@ -55,7 +55,7 @@ target_link_libraries(core PUBLIC bluray edge264 ffaudio)
 target_compile_options(core PRIVATE -O2 -Wall)
 
 if(ANDROID)
-  add_library(mvcplayer SHARED android/jni.cpp android/renderer_gl.cpp android/audio_aaudio.cpp core/scene_gl.cpp)
+  add_library(mvcplayer SHARED android/jni.cpp android/renderer_gl.cpp android/audio_aaudio.cpp android/ffaudio_jni.cpp core/scene_gl.cpp)
   target_link_libraries(mvcplayer core android log EGL GLESv3 aaudio -Wl,-Bsymbolic)
   target_link_options(mvcplayer PRIVATE -Wl,-z,max-page-size=16384)
   if(ARM_TEST)   # static test binary, runnable under qemu-aarch64

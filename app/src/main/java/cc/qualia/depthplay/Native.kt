@@ -23,6 +23,12 @@ object Native {
     external fun setDecoderThreads(h: Long, n: Int)
     external fun setRenderParams(h: Long, mode: Int, swap: Boolean, brightness: Float, convergence: Float,
                                  subDepth: Float, subScale: Float, subShiftY: Float, zoom: Float)
+    external fun setSubDelay(h: Long, ms: Int)
+    external fun ffaCreate(codec: String): Long
+    external fun ffaDecode(h: Long, input: java.nio.ByteBuffer, offset: Int, size: Int, out: java.nio.ByteBuffer): Int
+    external fun ffaRate(h: Long): Int
+    external fun ffaReset(h: Long)
+    external fun ffaRelease(h: Long)
     external fun setCursor(h: Long, x: Float, y: Float, on: Boolean)
     external fun stats(h: Long): String
 }

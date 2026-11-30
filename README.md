@@ -1,5 +1,7 @@
 # ISO Player
 
+<img src="docs/icon.png" width="128" alt="ISO Player icon">
+
 MVC 3D .iso player for the Xreal Aura.
 
 This opens decrypted .iso files and plays them in 3D, on the fly, on the Aura. It plays regular 3D video files too.
@@ -9,14 +11,17 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 ## What it does
 
 - Opens a 3D Blu-ray .iso straight from device storage and plays it in stereo
-- Point it at your movie folders and it lists every .iso and video file it finds
+- Point it at your movie folders and it lists every .iso and video file it finds, with cover art or a frame from the video as the thumbnail
+- Sort the library by recent, name or type, and tick which kinds show up (discs, 3D, VR, 2D)
+- Pinch and hold a title to select it and take it off the list. The files themselves are never touched.
 - Video files too: MV-HEVC, side-by-side and over-under, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
-- 3D VR180 video files
-- A follow mode that keeps the screen parked in your view, HUD style
+- 3D VR180 video files, with options for wider lenses (190, 200, 220, 360) and fisheye
+- A follow mode that keeps the screen parked in your view, HUD style, and remembers where you like it
+- Recenter that sticks to your view until you tap, so you can drop the screen exactly where you want it
 - Decodes MVC (the second eye) in software, so there's no conversion step
-- Audio: Dolby Digital, DD+, TrueHD, DTS, DTS-HD MA and LPCM, mixed down to stereo
-- PGS subtitles, with depth, size and position controls
-- A floating screen you can resize, push back, raise, curve, and dim the room around
+- Audio: Dolby Digital, DD+, TrueHD, DTS, DTS-HD MA and LPCM, mixed down to stereo. Video files get the same decoders when the device has none of its own.
+- PGS subtitles, with depth, size, position and delay controls
+- A floating screen you can resize, push back, raise and curve, with your surroundings dimmed as much as you like
 - 3D, swapped eyes, or plain 2D
 - Chapters, seeking, and resume where you left off
 - Tap the screen to show or hide the controls. Double tap to play/pause, double tap the sides to skip, pinch and drag to move the screen.

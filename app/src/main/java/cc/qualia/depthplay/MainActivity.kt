@@ -13,7 +13,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.graphics.lerp
+import androidx.xr.runtime.math.Vector3
+import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.layout
@@ -61,7 +68,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.9.0"
+private const val VERSION = "0.10.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -97,7 +104,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var diag by mutableStateOf("")
     private var recents by mutableStateOf(listOf<Store.Recent>())
     private var escalated = false
-    private var curvePop by mutableStateOf(false)
+    private var pop by mutableStateOf(0)              // the small slider above the seek bar: 0 none, 1 curve, 2 dim surroundings
+    private var popTouch by mutableStateOf(0)
+    private var gazing by mutableStateOf(false)       // recenter held on: the screen rides the viewer's gaze until the next tap
+    private var gazeJob: Job? = null
+    private var preFollow: Pair<XrScreen.Place, Settings>? = null
+    private var selecting by mutableStateOf(false)
+    private var selected by mutableStateOf(setOf<String>())
+    private var privateView by mutableStateOf(false)
+    private var hidden by mutableStateOf(setOf<String>())
+    private var shelf by mutableStateOf(setOf<String>())
+    private var coverTick by mutableStateOf(0)
+    private var thumbJob: Job? = null
     // video files (anything that isn't a disc image) play through the system decoders
     private var exo: ExoPlayer? = null
     private var fileLayout by mutableStateOf(0)       // 0 auto, 1 2D, 2 full SBS, 3 half SBS, 4 full over-under, 5 half over-under, 6 MV-HEVC
@@ -119,6 +137,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         settings = store.loadSettings()
         recents = store.recents()
         folders = store.folders()
+        hidden = store.set("hidden"); shelf = store.set("private")
         rescan()
         xr = XrScreen(this, this)
         xr.init()
@@ -166,6 +185,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     override fun locked(): Boolean = locked
 
     override fun onTap() {
+        if (gazing) { stopGazing(); return }
         toggleControls()
     }
 
@@ -180,7 +200,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (width != null) n = n.copy(width = width)
         if (n != settings) { settings = n; xr.layout(n) }
         if (!final && controlsShown) xr.fadeControls()
-        if (final) { store.saveSettings(settings); xr.placeControls(controlsShown, drawerOpen) }
+        if (final) { if (following) rememberHud(); persist(); xr.placeControls(controlsShown, drawerOpen) }
     }
 
     override fun onCursor(u: Float, v: Float, on: Boolean) { if (engine != 0L) Native.setCursor(engine, u, v, on && !locked) }
@@ -256,7 +276,53 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 } catch (e: Exception) { }
                 out
             }
+            fetchCovers()
         }
+    }
+
+    /** Fills in missing thumbnails in the background: the cover a disc carries, or a frame from somewhere in a video. */
+    private fun fetchCovers() {
+        thumbJob?.cancel()
+        val list = (scanned + recents.map { it.uri to it.name }).distinctBy { it.first }
+        val tmp = java.io.File(cacheDir, "thumbs").apply { mkdirs() }
+        thumbJob = lifecycleScope.launch(Dispatchers.IO) {
+            for ((u, name) in list) {
+                ensureActive()
+                while (playingTitle != null || busy) delay(1000)
+                val out = store.coverFile(u); val none = store.noCover(u)
+                if (out.exists() || none.exists()) continue
+                val ok = try { if (name.endsWith(".iso", true)) discCover(Uri.parse(u), out, tmp) else frameCover(Uri.parse(u), name, out) } catch (t: Throwable) { false }
+                if (ok) withContext(Dispatchers.Main) { coverTick++ } else try { none.createNewFile() } catch (e: Exception) { }
+            }
+        }
+    }
+
+    private fun discCover(uri: Uri, out: java.io.File, tmp: java.io.File): Boolean {
+        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return false
+        val h = Native.create()
+        try {
+            if (!Native.open(h, pfd.detachFd(), tmp.absolutePath)) return false
+            val b = Native.cover(h) ?: return false
+            out.writeBytes(b); return true
+        } finally { Native.destroy(h) }
+    }
+
+    private fun frameCover(uri: Uri, name: String, out: java.io.File): Boolean {
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(this, uri)
+            val dur = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val at = (dur * (0.15 + Math.random() * 0.45)).toLong() * 1000
+            var b = r.getScaledFrameAtTime(at, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1280, 1280) ?: return false
+            // one eye only, and un-squeezed if the file packs two half-width or half-height pictures
+            val l = guessLayout(name, b.width, b.height, false)
+            if (l == 2 || l == 3 || l == 7) b = android.graphics.Bitmap.createBitmap(b, 0, 0, b.width / 2, b.height)
+            if (l == 4 || l == 5 || l == 8) b = android.graphics.Bitmap.createBitmap(b, 0, 0, b.width, b.height / 2)
+            val w = 640; val h = (when (l) { 3 -> b.height / 2f; 5 -> b.height * 2f; else -> b.height.toFloat() } * w / b.width).toInt().coerceIn(120, 960)
+            b = android.graphics.Bitmap.createScaledBitmap(b, w, h, true)
+            out.outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, it) }
+            return true
+        } finally { try { r.release() } catch (e: Exception) { } }
     }
 
     private fun addFolder(uri: Uri) {
@@ -276,8 +342,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n]) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
         recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it)) }
-        return out.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
+        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 }
+        return when (settings.sortBy) {
+            1 -> vis.sortedBy { it.name.lowercase() }
+            2 -> vis.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindOf(it.name)) }.thenBy { it.name.lowercase() })
+            else -> vis.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
+        }
     }
+
+    private fun endSelect() { selecting = false; selected = emptySet() }
+    private fun removeSelected() { hidden = hidden + selected; store.putSet("hidden", hidden); endSelect() }
+    private fun shelveSelected() { shelf = if (privateView) shelf - selected else shelf + selected; store.putSet("private", shelf); endSelect() }
 
     // ------------------------------------------------------------ video files
 
@@ -294,9 +369,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU")
 
     /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
-    private fun resolvedLayout(): Int {
-        if (fileLayout != 0) return fileLayout
-        val n = fileName.lowercase()
+    private fun resolvedLayout(): Int = if (fileLayout != 0) fileLayout else guessLayout(fileName, vidW, vidH, vidMv)
+
+    private fun guessLayout(name: String, vidW: Int, vidH: Int, vidMv: Boolean): Int {
+        val n = name.lowercase()
         fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
         val shape = if (vidH > 0) vidW.toFloat() / vidH else 0f
         return when {
@@ -325,8 +401,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             6 -> if (settings.swapEyes != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
-        xr.setFormat(mode, asp, false, l == 7 || l == 8)
-        if (xr.domeMode && !controlsShown) controlsShown = true      // nothing to tap on a dome, so the bar stays
+        xr.setFormat(mode, asp, false, l == 7 || l == 8, settings.domeFov, settings.fisheye)
+        if (l == 7 || l == 8) { stopGazing(); stopFollowing(false) }      // a dome stays put around the viewer
         fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "")
         if (screenReady && playingTitle != null) {
             if (xr.needsRebuild(settings)) x.clearVideoSurface()
@@ -339,7 +415,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
-        val p = ExoPlayer.Builder(this).build()
+        val p = ExoPlayer.Builder(this, PlayerRenderers(this)).build()
         exo = p; discUri = uri; fileName = name; discName = name
         fileLayout = 0; fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
         p.addListener(object : Player.Listener {
@@ -402,12 +478,31 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val swap = s.swapEyes != (s.curve >= 0.02f && xr.meshCurves)
         Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, swap, s.brightness, s.convergence / 100f,
             s.subDepth / 100f, s.subScale, s.subShift / 100f, s.zoom)
+        Native.setSubDelay(engine, (s.subDelay * 1000).toInt())
+    }
+
+    // While the screen is following, its size and distance are the follow placement; the everyday ones are what gets stored.
+    private fun persist(n: Settings = settings) {
+        val pre = preFollow?.second
+        store.saveSettings(if (following && pre != null) n.copy(distance = pre.distance, width = pre.width, height = pre.height) else n)
+    }
+
+    private fun rememberHud() {
+        val d = xr.hudDirection
+        settings = settings.copy(hudSet = true, hudX = d.x, hudY = d.y, hudZ = d.z, hudDist = settings.distance, hudWidth = settings.width)
+    }
+
+    private fun showPop(n: Int) {
+        pop = n; popTouch++
+        if (n != 0 && drawerOpen && !xr.drawerDetached) drawerOpen = false
+        xr.barExtra = if (n != 0) XrScreen.POP_H else 0
+        if (playingTitle != null) xr.placeControls(controlsShown, drawerOpen)
     }
 
     private fun applySettings(n: Settings, relayout: Boolean = false) {
         val decoderChanged = n.decoder != settings.decoder
         settings = n
-        store.saveSettings(n)
+        persist(n)
         pushRender()
         if (decoderChanged && engine != 0L) { escalated = false; Native.setDecoderThreads(engine, if (n.decoder == 2) -1 else 0) }
         if (relayout && playingTitle != null) {
@@ -458,7 +553,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun stopPlayback() {
         if (playingTitle == null) return
+        gazing = false; gazeJob?.cancel(); gazeJob = null
         stopFollowing(false)
+        pop = 0; xr.barExtra = 0
         saveResume()
         exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
         if (engine != 0L) { Native.setPlaying(engine, false); Native.setSurfaces(engine, null) }
@@ -468,14 +565,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         playingTitle = null; isPlaying = false; locked = false
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
+        fetchCovers()
     }
 
     private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; pbPlay(isPlaying) }
 
-    private fun lockNow() { if (xr.domeMode) return; locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
+    private fun lockNow() { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
 
     private fun toggleControls() {
-        if (playingTitle == null || xr.domeMode) return
+        if (playingTitle == null) return
         controlsShown = !controlsShown
         xr.placeControls(controlsShown, drawerOpen)
     }
@@ -485,11 +583,39 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.recenter(); applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen)
     }
 
-    /** The screen trails the viewer's gaze until the next tap on it. */
+    /** Recenter, held on: the screen rides wherever the viewer looks until the button or the picture is tapped. */
+    private fun toggleGaze() {
+        if (playingTitle == null) return
+        if (gazing) { stopGazing(); return }
+        if (xr.domeMode) { doRecenter(); return }
+        stopFollowing()
+        gazing = true
+        gazeJob = lifecycleScope.launch {
+            while (gazing) {
+                if (xr.gazeStep()) { xr.layout(settings); if (controlsShown) xr.placeControls(true, drawerOpen) }
+                delay(16)
+            }
+        }
+    }
+
+    private fun stopGazing() {
+        if (!gazing) return
+        gazing = false; gazeJob?.cancel(); gazeJob = null
+        if (playingTitle != null) { applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen) }
+    }
+
+    /** Follow: the screen keeps its spot in the viewer's field of view, HUD style, and remembers that spot between movies. */
     private fun startFollowing() {
-        if (playingTitle == null || following) return
+        if (playingTitle == null || following || xr.domeMode) return
+        stopGazing()
+        val s = settings
+        preFollow = xr.place() to s
         following = true
-        xr.beginFollow()
+        if (s.hudSet) {
+            settings = s.copy(distance = s.hudDist, width = s.hudWidth, height = 0f)
+            xr.beginFollow(Vector3(s.hudX, s.hudY, s.hudZ))
+            applySettings(settings, true)
+        } else xr.beginFollow()
         // HUD mode: gestures only. Tap the picture if you want the bar back; it follows along too.
         controlsShown = false; xr.placeControls(false, drawerOpen)
         followJob = lifecycleScope.launch {
@@ -500,10 +626,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** Leaving follow puts the screen back where and how it was before. */
     private fun stopFollowing(showControls: Boolean = true) {
         if (!following) return
-        following = false; followJob?.cancel(); followJob = null
-        if (showControls && playingTitle != null) xr.placeControls(controlsShown, drawerOpen)
+        rememberHud()
+        val pre = preFollow
+        following = false; followJob?.cancel(); followJob = null; preFollow = null
+        if (pre != null) { xr.restore(pre.first); settings = settings.copy(distance = pre.second.distance, width = pre.second.width, height = pre.second.height) }
+        store.saveSettings(settings)
+        if (showControls && playingTitle != null) { applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen) }
     }
 
     private fun seekTo(ms: Long) {
@@ -538,8 +669,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             PlayerUi(t)
         } else {
-            val k = menuSkin; val plain = k === Skins[0]
-            Box(Modifier.fillMaxSize().skinPanel(if (plain) k.copy(panel = Ink, border = Color.Transparent) else k, if (plain) 28.dp else k.radius)) {
+            val plain = menuSkin === Skins[0]
+            val away = privateView && page == "library" && disc == null
+            val k = if (away) menuSkin.copy(panel = lerp(if (plain) Ink else menuSkin.panel, Color(0xFF34103A), 0.5f)) else if (plain) menuSkin.copy(panel = Ink) else menuSkin
+            Box(Modifier.fillMaxSize().skinPanel(if (plain) k.copy(border = Color.Transparent) else k, if (plain) 28.dp else k.radius)) {
                 CompositionLocalProvider(LocalContentColor provides k.fg) {
                     Column {
                         TitleBar(k, "")
@@ -603,8 +736,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Header(trailing: @Composable RowScope.() -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("ISO Player", fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                Text("MVC 3D .iso Player", color = dim, fontSize = 15.sp)
+                // tapping the name swaps between the library and the private shelf; nothing lights up to give it away
+                Text("ISO Player", fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { privateView = !privateView; endSelect() })
+                Text(if (privateView) "Private shelf" else "MVC 3D .iso Player", color = dim, fontSize = 15.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), content = trailing)
         }
@@ -612,13 +747,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     @Composable
     private fun Cover(uri: String, name: String, modifier: Modifier) {
-        val bmp = remember(uri, recents) { try { store.coverFile(uri).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } } catch (e: Exception) { null } }
+        val bmp = remember(uri, recents, coverTick) { try { store.coverFile(uri).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } } catch (e: Exception) { null } }
         Box(modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xFF1A2130)), contentAlignment = Alignment.Center) {
             if (bmp != null) Image(bmp.asImageBitmap(), name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else Text(name.removeSuffix(".iso").take(28), Modifier.padding(10.dp), color = Color(0xFF8EA0BD), fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun Library() {
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
@@ -629,6 +765,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Header {
+                if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
                 IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
                 IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
                 IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
@@ -637,16 +774,39 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
-            Spacer(Modifier.height(22.dp))
-            if (all.isEmpty()) Text("Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file.", color = dim)
+            Spacer(Modifier.height(14.dp))
+            if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${selected.size} selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
+                Pill("Remove from library") { removeSelected() }
+                Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
+                Pill("Select all") { selected = all.map { it.uri }.toSet() }
+                Pill("Cancel") { endSelect() }
+            } else Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Recent", "Name", "Type").forEachIndexed { v, n -> Pill(n, settings.sortBy == v) { applySettings(settings.copy(sortBy = v)) } } }
+                Spacer(Modifier.weight(1f))
+                Text("Show", color = dim, fontSize = 13.sp)
+                listOf("Discs" to 1, "3D" to 4, "VR" to 2, "2D" to 8).forEach { (n, bit) ->
+                    val on = settings.showMask and bit != 0
+                    Row(Modifier.clickable { applySettings(settings.copy(showMask = settings.showMask xor bit)) }.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = on, onCheckedChange = null, modifier = Modifier.padding(6.dp)); Text(n, fontSize = 14.sp)
+                    }
+                }
+            }
+            fun tap(it: Item) { if (selecting) selected = if (it.uri in selected) selected - it.uri else selected + it.uri else play(it) }
+            fun hold(it: Item) { selecting = true; selected = selected + it.uri }
+            if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
+                else if (scanned.isEmpty() && recents.isEmpty()) "Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file."
+                else "Nothing to show with these boxes ticked.", color = dim)
             else if (settings.gallery) {
                 all.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { it ->
-                            Column(Modifier.weight(1f).clickable(enabled = !busy) { play(it) }) {
+                            Column(Modifier.weight(1f).combinedClickable(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) })) {
                                 Box {
                                     Cover(it.recent?.uri ?: it.uri, it.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                                    Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, OVERLAY) { details(it) } }
+                                    if (it.uri in selected) Box(Modifier.matchParentSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
+                                    if (!selecting) Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, OVERLAY) { details(it) } }
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
@@ -658,15 +818,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             } else {
                 all.forEach { it ->
-                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { play(it) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().background(if (it.uri in selected) skin.fill.copy(alpha = 0.22f) else Color.Transparent).combinedClickable(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Cover(it.recent?.uri ?: it.uri, it.name, Modifier.width(112.dp).height(63.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(status(it), color = dim, fontSize = 13.sp)
                         }
-                        if (it.recent != null && scanned.none { s -> s.first == it.uri }) TextButton(onClick = { store.forget(it.uri); recents = store.recents() }) { Text("Remove") }
-                        IconBtn(Ic.info, "Details", 44.dp) { details(it) }
+                        if (!selecting) IconBtn(Ic.info, "Details", 44.dp) { details(it) }
                     }
                 }
             }
@@ -767,6 +926,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Add folder") { folderPicker.launch(null) }
                 Pill("Rescan") { rescan() }
             }
+            if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("${hidden.size} removed from the library", Modifier.weight(1f))
+                Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
+            }
+            Text("Pinch and hold a title in the library to select it, then remove it from the list. The file itself is never touched.", color = dim, fontSize = 13.sp)
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
             Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
@@ -783,7 +947,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Double tap the left or right side: back or forward 10 seconds",
                     "Pinch and drag the picture: move the screen",
                     "Pinch with both hands and pull apart: resize (experimental)",
-                    "When locked, pinch and hold on the picture until the ring fills to unlock").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                    "When locked, pinch and hold on the picture until the ring fills to unlock",
+                    "Recenter: the screen follows your view until you tap it or the button again",
+                    "Follow (the eye): the screen keeps its spot in your view and remembers it for next time").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
@@ -802,24 +968,37 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     @Composable
     private fun PlayerUi(t: Title) {
+        LaunchedEffect(pop, popTouch) { if (pop != 0) { delay(10_000); showPop(0) } }       // the little slider puts itself away
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (!controlsShown) return@BoxWithConstraints
             val inWindow = drawerOpen && !xr.drawerDetached
-            val barH = if (inWindow) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else maxHeight
-            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) {
-                Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, playerSkin) }
-                if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
+            val popOn = pop != 0 && !inWindow
+            val full = maxHeight
+            val barH = if (inWindow) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else if (popOn) maxHeight * (XrScreen.BAR_H.toFloat() / (XrScreen.BAR_H + XrScreen.POP_H)) else maxHeight
+            Column(Modifier.fillMaxSize()) {
+                if (popOn) Box(Modifier.fillMaxWidth().height(full - barH), contentAlignment = Alignment.Center) { PopRow(playerSkin) }
+                Row(Modifier.fillMaxWidth().weight(1f), verticalAlignment = Alignment.Top) {
+                    Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, playerSkin) }
+                    if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
+                }
             }
         }
     }
 
+    /** A small slider that floats just above the seek bar, for the two things worth changing mid-movie. */
     @Composable
-    private fun CurveRow(k: Skin) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Curve", color = k.text, fontFamily = k.font, fontSize = 14.sp)
-            Slider(value = settings.curve, onValueChange = { applySettings(settings.copy(curve = if (it < 0.03f) 0f else it), true) }, modifier = Modifier.weight(1f).padding(horizontal = 14.dp))
-            Text(if (settings.curve < 0.02f) "Flat" else "%d%%".format((settings.curve * 100).toInt()), color = k.text, fontFamily = k.font, fontSize = 14.sp, modifier = Modifier.width(54.dp))
-            Pill("Done") { curvePop = false }
+    private fun PopRow(k: Skin) {
+        val curve = pop == 1
+        val v = if (curve) settings.curve else settings.roomDim
+        Row(Modifier.fillMaxWidth(0.5f).fillMaxHeight(0.88f).skinPanel(k, if (k === Skins[0]) 24.dp else k.radius).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            CompositionLocalProvider(LocalContentColor provides k.fg) {
+                Icon(if (curve) Ic.curve else Ic.dim, null, tint = k.fg, modifier = Modifier.size(20.dp))
+                Text(if (curve) "Curve" else "Dim surroundings", Modifier.padding(start = 8.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
+                Slider(value = v, onValueChange = { popTouch++; applySettings(if (curve) settings.copy(curve = if (it < 0.03f) 0f else it) else settings.copy(roomDim = it), true) },
+                    onValueChangeFinished = { xr.placeControls(controlsShown, drawerOpen) }, modifier = Modifier.weight(1f).height(34.dp).padding(horizontal = 12.dp))
+                Text(if (curve && v < 0.02f) "Flat" else if (!curve && v < 0.02f) "Off" else "%d%%".format((v * 100).toInt()), Modifier.width(48.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
+                Text("✕", Modifier.clickable { showPop(0) }.padding(8.dp), color = k.fg, fontSize = 15.sp)
+            }
         }
     }
 
@@ -835,19 +1014,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
                 Column {
                     TitleBar(k, fileName.ifBlank { discName })
-                    if (k.topSeek && !curvePop) SeekBar(frac, t, Modifier.fillMaxWidth().height(22.dp), k) { seekTo((it * t.durationMs).toLong()) }
+                    if (k.topSeek) SeekBar(frac, t, Modifier.fillMaxWidth().height(22.dp), k) { seekTo((it * t.durationMs).toLong()) }
                     Column(Modifier.weight(1f).padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.SpaceEvenly) {
-                        if (curvePop) CurveRow(k)
-                        else if (!k.topSeek) Row(if (k.well) Modifier.skinWell(k).padding(horizontal = 12.dp, vertical = 2.dp) else Modifier, verticalAlignment = Alignment.CenterVertically) {
+                        if (!k.topSeek) Row(if (k.well) Modifier.skinWell(k).padding(horizontal = 12.dp, vertical = 2.dp) else Modifier, verticalAlignment = Alignment.CenterVertically) {
                             Time(positionMs)
                             SeekBar(frac, t, Modifier.weight(1f).padding(horizontal = 14.dp), k) { seekTo((it * t.durationMs).toLong()) }
                             Time(t.durationMs)
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                IconBtn(Ic.center, "Recenter") { doRecenter() }
-                                IconBtn(Ic.curve, "Curve", role = if (curvePop || settings.curve >= 0.02f) ON else NORMAL) { curvePop = !curvePop }
-                                IconBtn(Ic.follow, "Follow my view", role = if (following) ON else NORMAL) { if (following) stopFollowing() else startFollowing() }
+                                IconBtn(Ic.center, "Recenter: follows your view until you tap again", role = if (gazing) ON else NORMAL) { toggleGaze() }
+                                IconBtn(Ic.curve, "Curve", role = if (pop == 1 || settings.curve >= 0.02f) ON else NORMAL) { showPop(if (pop == 1) 0 else 1) }
+                                IconBtn(Ic.dim, "Dim surroundings", role = if (pop == 2 || settings.roomDim >= 0.02f) ON else NORMAL) { showPop(if (pop == 2) 0 else 2) }
+                                IconBtn(Ic.follow, "Follow: keeps its spot in your view", role = if (following) ON else NORMAL) { if (following) stopFollowing() else startFollowing() }
                                 IconBtn(Ic.lock, "Lock hand controls") { lockNow() }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -873,7 +1052,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                         t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
                                     }
                                 }
-                                IconBtn(Ic.screen, "Screen settings", role = if (drawerOpen) ON else NORMAL) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
+                                IconBtn(Ic.screenGear, "More options", role = if (drawerOpen) ON else NORMAL) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
                                 IconBtn(Ic.close, "Close movie", role = DANGER) { stopPlayback() }
                             }
                         }
@@ -933,7 +1112,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
         Surface(Modifier.fillMaxSize(), color = Color(0xF0050607), shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.SpaceEvenly) {
-                if (curvePop) CurveRow(TimelineSkin) else SeekBar((positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f), t, Modifier.fillMaxWidth(), TimelineSkin) { seekTo((it * t.durationMs).toLong()) }
+                SeekBar((positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f), t, Modifier.fillMaxWidth(), TimelineSkin) { seekTo((it * t.durationMs).toLong()) }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Word(if (isPlaying) "PAUSE" else "PLAY", Color.White) { togglePlay() }
@@ -942,8 +1121,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Text(fmtTime(positionMs) + " / " + fmtTime(t.durationMs), color = Color.White, fontFamily = mono, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 10.dp))
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Word("RECENTER") { doRecenter() }
-                        Word(if (settings.curve < 0.02f) "CURVE OFF" else "CURVE %d%%".format((settings.curve * 100).toInt()), if (curvePop) Color.White else Color(0xFFAAB3C0)) { curvePop = !curvePop }
+                        Word("RECENTER", if (gazing) Color.White else Color(0xFFAAB3C0)) { toggleGaze() }
+                        Word(if (settings.curve < 0.02f) "CURVE OFF" else "CURVE %d%%".format((settings.curve * 100).toInt()), if (pop == 1) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 1) 0 else 1) }
+                        Word(if (settings.roomDim < 0.02f) "DIM OFF" else "DIM %d%%".format((settings.roomDim * 100).toInt()), if (pop == 2) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 2) 0 else 2) }
                         Word("FOLLOW", if (following) Color.White else Color(0xFFAAB3C0)) { if (following) stopFollowing() else startFollowing() }
                         Word("LOCK") { lockNow() }
                     }
@@ -961,7 +1141,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
                             }
                         }
-                        Word("SCREEN", if (drawerOpen) Color.White else Color(0xFFAAB3C0)) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
+                        Word("MORE", if (drawerOpen) Color.White else Color(0xFFAAB3C0)) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
                         Word("CLOSE", Color(0xFFFF5A36)) { stopPlayback() }
                     }
                 }
@@ -1007,10 +1187,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(fileInfo, fontSize = 12.sp, color = dim)
                     layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
+                    if (xr.domeMode) {
+                        Text("How wide the video was shot", fontSize = 13.sp, color = skin.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(180f, 190f, 200f, 220f, 360f).forEach { f -> Pill("%d°".format(f.toInt()), s.domeFov == f) { applySettings(s.copy(domeFov = f)); applyFileLayout() } } }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Pill("Equirectangular", !s.fisheye) { applySettings(s.copy(fisheye = false)); applyFileLayout() }
+                            Pill("Fisheye", s.fisheye) { applySettings(s.copy(fisheye = true)); applyFileLayout() }
+                        }
+                    }
                     Text("Shape", fontSize = 13.sp, color = skin.text)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Auto", "16:9", "1.85", "2.39", "4:3").forEachIndexed { v, n -> Pill(n, fileAspect == v) { fileAspect = v; applyFileLayout() } } }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes (MV-HEVC)", s.swapEyes) { applySettings(s.copy(swapEyes = !s.swapEyes)); applyFileLayout() } }
-                    Adjust("Dim the room", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                    Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 } else {
                 Text("Picture", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1019,7 +1207,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Pill("2D", s.mode == 1) { applySettings(s.copy(mode = 1)) }
                 }
                 Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
-                Adjust("dim the room", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 Adjust("3D depth shift", s.convergence, Settings().convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
                 Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
                 Spacer(Modifier.height(8.dp))
@@ -1027,9 +1215,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Depth", s.subDepth, Settings().subDepth, -1f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
                 Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
                 Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
+                Adjust("Delay", s.subDelay, 0f, -5f..5f, "%+.1f s".format(s.subDelay)) { s.copy(subDelay = (it * 10).toInt() / 10f) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift), true) }
+                    Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift, subDelay = 0f), true) }
                     Pill("Stats", s.showStats) { applySettings(s.copy(showStats = !s.showStats)) }
                 }
             }

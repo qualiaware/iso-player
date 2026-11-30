@@ -82,6 +82,7 @@ FN(void, setRenderParams)(JNIEnv*, jobject, jlong h, jint mode, jboolean swap, j
     E(h)->renderer.setParams(p);
 }
 
+FN(void, setSubDelay)(JNIEnv*, jobject, jlong h, jint ms) { E(h)->player.setSubDelayMs(ms); }
 FN(void, setCursor)(JNIEnv*, jobject, jlong h, jfloat x, jfloat y, jboolean on) { E(h)->renderer.setCursor(x, y, on); }
 
 FN(jstring, stats)(JNIEnv* env, jobject, jlong h) {

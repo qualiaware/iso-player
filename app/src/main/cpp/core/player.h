@@ -57,6 +57,7 @@ public:
     void seekMs(int64_t ms);
     void setAudioTrack(int idx);
     void setSubTrack(int idx);          // -1 = off
+    void setSubDelayMs(int ms) { subDelay90_ = (int64_t)ms * 90; }   // + shows subtitles later
     void setDecoderThreads(int n) { decThreads_ = n; }   // 0 = single thread, -1 = auto
     int64_t positionMs();
     int64_t durationMs() const;
@@ -100,6 +101,7 @@ private:
     uint16_t depPid_ = 0x1012;
     int audioIdx_ = 0, subIdx_ = -1;
     int decThreads_ = 0;
+    std::atomic<int64_t> subDelay90_{0};
     bool freeRun_ = false;
 
     std::mutex m_;

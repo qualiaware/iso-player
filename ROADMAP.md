@@ -45,13 +45,25 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - 3D VR180 for video files
 - HUD follow mode with smooth catch-up
 
+## Done in 0.10.0
+
+- Dolby and DTS sound for video files on devices that can't decode them
+- Curve and "dim surroundings" as small sliders that pop up over the seek bar
+- Library sorting, filters by kind, thumbnails for everything, select and remove
+- Wider VR lenses and fisheye, and the dome takes taps and the lock now
+- Follow remembers its spot. Recenter sticks to your view until you tap.
+- Subtitle delay
+
 ## Next
+
+- **More subtitles.** Load an .srt next to the file, then search online for one (OpenSubtitles style) from inside the player. This needs text subtitles for video files first, which is the item below.
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
 - Subtitles, brightness and the pointer for video files, the way discs have them.
 - Anaglyph (red/cyan) as an input format.
 - Eye order for side-by-side and over-under files on a curved screen.
-- Tap and gesture controls on the VR180 dome.
+- Turn follow on and off by looking at your left hand and pinching. Needs hand tracking, which the app doesn't ask for yet.
+- A frame grab as the thumbnail for discs that don't carry cover art.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.
