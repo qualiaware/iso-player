@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.11.2"
+private const val VERSION = "0.12.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -118,6 +118,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var shelf by mutableStateOf(setOf<String>())
     private var coverTick by mutableStateOf(0)
     private var thumbJob: Job? = null
+    private var shares by mutableStateOf(listOf<Net.Share>())
+    private var shareForm by mutableStateOf<Net.Share?>(null)    // the add/edit form, when open
+    private var netBusy by mutableStateOf(false)
     private var privFolders by mutableStateOf(setOf<String>())
     private var barNote by mutableStateOf<String?>(null)
     private var gl: FileGl? = null                    // the app's own renderer for video files, when it is in use
@@ -149,6 +152,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         settings = store.loadSettings()
         recents = store.recents()
         folders = store.folders()
+        Net.load(this); shares = Net.shares(this)
         hidden = store.set("hidden"); shelf = store.set("private"); privFolders = store.set("privFolders")
         rescan()
         xr = XrScreen(this, this)
@@ -223,6 +227,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     // ------------------------------------------------------------ disc handling
 
     private fun displayName(uri: Uri): String {
+        if (Net.isNet(uri)) return Net.nameOf(uri)
         try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) return c.getString(0) ?: ""
@@ -235,14 +240,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (busy) return
         if (privateView && uri.toString() !in shelf) { shelf = shelf + uri.toString(); store.putSet("private", shelf) }
         val nm = displayName(uri)
-        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (contentResolver.getType(uri) ?: "").startsWith("video/"))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
+        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && (contentResolver.getType(uri) ?: "").startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
         closeDisc()
         busy = true; message = null; page = "library"
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
                     try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-                    val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return@withContext "Could not open that file."
+                    val pfd = try { openFd(uri) } catch (e: Exception) { return@withContext if (Net.isNet(uri)) "Couldn't open that over the network: " + Net.plain(e) else "Could not open that file." } ?: return@withContext "Could not open that file."
                     val h = Native.create()
                     if (!Native.open(h, pfd.detachFd(), cacheDir.absolutePath)) {
                         val err = Native.error(h); Native.destroy(h); return@withContext err.ifBlank { "Could not read this image." }
@@ -291,6 +296,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 } catch (e: Exception) { }
                 out
             }
+            // network shares are slower, so local files show first and the shares are added as they answer
+            val nets = shares
+            if (nets.isNotEmpty()) {
+                netBusy = true
+                val found = withContext(Dispatchers.IO) {
+                    nets.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } } }
+                }
+                scanned = (scanned + found).distinctBy { it.first }
+                netBusy = false
+            }
             // what turns up in a folder added from the private shelf goes onto the shelf, once; moving a title back sticks
             val seen = store.set("privSeen"); val fresh = fromPriv.toSet() - seen
             if (fresh.isNotEmpty()) { shelf = shelf + fresh; store.putSet("private", shelf); store.putSet("privSeen", seen + fresh) }
@@ -316,7 +331,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     private fun discCover(uri: Uri, out: java.io.File, tmp: java.io.File): Boolean {
-        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return false
+        val pfd = openFd(uri) ?: return false
         val h = Native.create()
         try {
             if (!Native.open(h, pfd.detachFd(), tmp.absolutePath)) return false
@@ -328,7 +343,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun frameCover(uri: Uri, name: String, out: java.io.File): Boolean {
         val r = android.media.MediaMetadataRetriever()
         try {
-            r.setDataSource(this, uri)
+            val netFd = if (Net.isNet(uri)) Net.openFd(this, uri) else null
+            if (netFd != null) r.setDataSource(netFd.fileDescriptor) else r.setDataSource(this, uri)
             val dur = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             val at = (dur * (0.15 + Math.random() * 0.45)).toLong() * 1000
             var b = r.getScaledFrameAtTime(at, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1280, 1280) ?: return false
@@ -353,6 +369,22 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         try { contentResolver.releasePersistableUriPermission(Uri.parse(f), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         folders = folders - f; store.setFolders(folders)
         if (f in privFolders) { privFolders = privFolders - f; store.putSet("privFolders", privFolders) }
+        rescan()
+    }
+
+    /** A readable file descriptor for a local file or one on a network share. */
+    private fun openFd(uri: Uri): android.os.ParcelFileDescriptor? = if (Net.isNet(uri)) Net.openFd(this, uri) else contentResolver.openFileDescriptor(uri, "r")
+
+    private fun saveShare(s: Net.Share) {
+        shares = shares.filter { it.id != s.id } + s
+        Net.saveShares(this, shares)
+        if (privateView) { privFolders = privFolders + s.key; store.putSet("privFolders", privFolders) }
+        rescan()
+    }
+
+    private fun removeShare(s: Net.Share) {
+        shares = shares.filter { it.id != s.id }; Net.saveShares(this, shares)
+        if (s.key in privFolders) { privFolders = privFolders - s.key; store.putSet("privFolders", privFolders) }
         rescan()
     }
 
@@ -438,7 +470,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val two = packed || l == 9
                 val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
                 g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
-                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = settings.anaMode; g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
+                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = anaShader(); g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
                 mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
                 px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
                 g.redraw()
@@ -461,7 +493,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
-        val p = ExoPlayer.Builder(this, PlayerRenderers(this)).build()
+        val p = ExoPlayer.Builder(this, PlayerRenderers(this)).apply {
+            if (Net.isNet(uri)) setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(Net.Factory()))
+        }.build()
         exo = p; discUri = uri; fileName = name; discName = name
         fileLayout = 0; fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
         p.addListener(object : Player.Listener {
@@ -616,10 +650,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fetchCovers()
     }
 
+    private fun anaShader() = when (settings.anaMode) { 1 -> 1; 2 -> 2; 3 -> 0; else -> 3 }
+
     private fun pushAna() {
         val g = gl ?: return
         val s = settings
-        g.anaType = s.anaType; g.anaMode = s.anaMode; g.anaShift = s.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
+        g.anaType = s.anaType; g.anaMode = anaShader(); g.anaShift = s.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
         g.redraw()
     }
 
@@ -759,6 +795,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         TitleBar(k, "")
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (disc != null) DiscPage(disc!!) else Library() }
+                            shareForm?.let { ShareForm(it) }
                         }
                     }
                 }
@@ -849,10 +886,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
                 IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
                 IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
+                IconBtn(Ic.network, "Add a network share", below = true) { shareForm = newShare() }
                 IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
                 Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
             }
             if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
+            if (netBusy) { Spacer(Modifier.height(10.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Looking through network shares…", color = dim, fontSize = 13.sp) } }
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
             Spacer(Modifier.height(14.dp))
@@ -916,6 +955,57 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Spacer(Modifier.width(10.dp)); Text("Always resume", fontSize = 15.sp)
             }
         }
+    }
+
+    private fun newShare() = Net.Share(java.util.UUID.randomUUID().toString().take(8), "", "", "", "", "", "")
+
+    /** Add or edit a network share: where it is, which shared folder, and who to log in as. Saved only once it connects. */
+    @Composable
+    private fun ShareForm(start: Net.Share) {
+        var host by remember(start) { mutableStateOf(start.host) }
+        var share by remember(start) { mutableStateOf(start.share) }
+        var folder by remember(start) { mutableStateOf(start.folder) }
+        var user by remember(start) { mutableStateOf(start.user) }
+        var pass by remember(start) { mutableStateOf(start.pass) }
+        var testing by remember(start) { mutableStateOf(false) }
+        var err by remember(start) { mutableStateOf<String?>(null) }
+        fun parsed(): Net.Share {
+            // accept \\pc\share\folder or smb://pc/share/folder pasted into the computer field
+            val raw = host.trim().removePrefix("smb://").trimStart('\\', '/').replace('\\', '/')
+            val parts = raw.split('/').filter { it.isNotBlank() }
+            val h = parts.firstOrNull() ?: ""
+            val sh = share.trim().trim('/', '\\').ifBlank { parts.getOrNull(1) ?: "" }
+            val fo = folder.trim().trim('/', '\\').ifBlank { parts.drop(2).joinToString("/") }
+            val (dom, u) = user.trim().let { if ('\\' in it) it.substringBefore('\\') to it.substringAfter('\\') else "" to it }
+            return start.copy(host = h, share = sh, folder = fo, user = u, pass = pass, domain = dom)
+        }
+        AlertDialog(onDismissRequest = { if (!testing) shareForm = null },
+            title = { Text(if (shares.any { it.id == start.id }) "Edit network share" else "Add a network share") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(host, { host = it }, label = { Text("Computer (IP address or name)") }, placeholder = { Text("192.168.1.20") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(share, { share = it }, label = { Text("Shared folder") }, placeholder = { Text("Movies") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(folder, { folder = it }, label = { Text("Folder inside it (optional)") }, placeholder = { Text("3D/Blu-ray") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(user, { user = it }, label = { Text("User name (empty for guest)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    Text("On Windows the user name is your Microsoft account email or local user name. The password is kept encrypted on the headset.", color = dim, fontSize = 12.sp)
+                    if (testing) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)); Text("Connecting…", fontSize = 13.sp) }
+                    err?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !testing, onClick = {
+                    val s = parsed()
+                    if (s.host.isBlank() || s.share.isBlank()) { err = "Fill in the computer and the shared folder."; return@TextButton }
+                    testing = true; err = null
+                    lifecycleScope.launch {
+                        val problem = withContext(Dispatchers.IO) { Net.test(s) }
+                        testing = false
+                        if (problem == null) { saveShare(s); shareForm = null } else err = problem
+                    }
+                }) { Text("Connect") }
+            },
+            dismissButton = { TextButton(enabled = !testing, onClick = { shareForm = null }) { Text("Cancel") } })
     }
 
     // ---- one disc
@@ -1007,6 +1097,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Add folder") { folderPicker.launch(null) }
                 Pill("Rescan") { rescan() }
             }
+            Text("Network shares", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("Shared folders on a computer or NAS on your network (SMB, the file sharing built into Windows and macOS).", color = dim, fontSize = 13.sp)
+            shares.filter { (it.key in privFolders) == privateView }.forEach { s ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.label + (if (s.user.isNotBlank()) "  ·  " + s.user else ""), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { shareForm = s }) { Text("Edit") }
+                    TextButton(onClick = { removeShare(s) }) { Text("Remove") }
+                }
+            }
+            Row(Modifier.padding(vertical = 6.dp)) { Pill("Add a network share") { shareForm = newShare() } }
             if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("${hidden.size} removed from the library", Modifier.weight(1f))
                 Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
@@ -1294,9 +1394,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Text("Anaglyph glasses it was made for", fontSize = 13.sp, color = skin.text)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v)); pushAna() } } }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("Auto colour", "Manual colour", "Black and white").forEachIndexed { v, n -> Pill(n, s.anaMode == v) { applySettings(s.copy(anaMode = v)); pushAna() } }
+                            listOf("Colour", "Line up", "Black and white", "Auto (experimental)").forEachIndexed { v, n -> Pill(n, s.anaMode == v) { applySettings(s.copy(anaMode = v)); pushAna() } }
                         }
-                        if (s.anaMode != 2) {
+                        if (s.anaMode == 1 || s.anaMode == 3) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Line up colour", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
                                 fun nudge(by: Float) { applySettings(s.copy(anaShift = (Math.round((s.anaShift + by) * 100) / 100f).coerceIn(-4f, 4f))); pushAna() }
@@ -1306,7 +1406,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 Text("↺", Modifier.clickable(enabled = s.anaShift != 0f) { applySettings(s.copy(anaShift = 0f)); pushAna() }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.anaShift != 0f) skin.fill else dim.copy(alpha = 0.3f))
                             }
                             Slider(value = s.anaShift, onValueChange = { applySettings(s.copy(anaShift = Math.round(it * 100) / 100f)); pushAna() }, valueRange = -4f..4f, modifier = Modifier.height(34.dp))
-                            Text(if (s.anaMode == 0) "Auto finds where each part of the picture sits in the other tint and takes its colour from there. If something far in front or far behind still has coloured edges, nudge Line up toward it."
+                            Text(if (s.anaMode == 3) "Experimental. Auto finds where each part of the picture sits in the other tint and takes its colour from there. If something far in front or far behind still has coloured edges, nudge Line up toward it."
                                 else "Slide until the main subject loses its red and blue edges. Only things at that depth come out clean.", fontSize = 12.sp, color = dim)
                         }
                     }

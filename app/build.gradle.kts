@@ -12,8 +12,8 @@ android {
         applicationId = "cc.qualia.depthplay"
         minSdk = 34
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.11.2"
+        versionCode = 21
+        versionName = "0.12.0"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release") } }
     }
@@ -50,4 +50,5 @@ dependencies {
     implementation("androidx.xr.arcore:arcore:1.0.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
+    implementation("com.hierynomus:smbj:0.14.0")
 }

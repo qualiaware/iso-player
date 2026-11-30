@@ -221,7 +221,7 @@ fun wordFor(label: String, playing: Boolean): String = when {
     label.startsWith("Play") -> if (playing) "PAUSE" else "PLAY"
     label.startsWith("Recenter") -> "CTR"; label.startsWith("Curve") -> "CRV"; label.startsWith("Follow") -> "FLW"; label.startsWith("Lock") -> "LCK"
     label.startsWith("Previous") -> "|<"; label.startsWith("Next") -> ">|"; label.startsWith("Audio") -> "TRK"; label.startsWith("Subtitles") -> "SUB"
-    label.startsWith("Screen") -> "SCR"; label.startsWith("More") -> "OPT"; label.startsWith("Dim") -> "DIM"; label.startsWith("Volume") -> "VOL"; label.startsWith("Reset") -> "RST"; label.startsWith("Close") -> "QUIT"; label.startsWith("Settings") -> "SET"; label.startsWith("Add") -> "+DIR"
+    label.startsWith("Screen") -> "SCR"; label.startsWith("More") -> "OPT"; label.startsWith("Dim") -> "DIM"; label.startsWith("Volume") -> "VOL"; label.startsWith("Reset") -> "RST"; label.startsWith("Close") -> "QUIT"; label.startsWith("Settings") -> "SET"; label.startsWith("Add a network") -> "+NET"; label.startsWith("Add") -> "+DIR"
     label.startsWith("List") -> "LIST"; label.startsWith("Gallery") -> "GRID"; label.startsWith("Details") -> "?"; label.startsWith("Back") -> "<-"
     else -> label.take(4).uppercase()
 }

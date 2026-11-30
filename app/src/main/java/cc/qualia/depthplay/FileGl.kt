@@ -46,8 +46,8 @@ class FileGl {
     @Volatile var swap = false
     /** Anaglyph glasses the file was made for: 0 red/cyan, 1 green/magenta, 2 amber/blue. */
     @Volatile var anaType = 0
-    /** Anaglyph colour: 0 auto (each pixel finds its match in the other tint), 1 manual line-up only, 2 black and white. */
-    @Volatile var anaMode = 0
+    /** Anaglyph colour, as the shader numbers it: 0 auto match (experimental), 1 line-up, 2 black and white, 3 simple colour. */
+    @Volatile var anaMode = 3
     /** Anaglyph: how far apart the two tints sit for things at screen depth, as a fraction of the picture width. */
     @Volatile var anaShift = 0f
     /** Size of the decoded picture, for the anaglyph match (which works in steps of a few pixels). */
@@ -150,7 +150,7 @@ class FileGl {
         common(prog)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uPacking"), packing)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uGain"), brightness)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), if (auto) 0 else if (anaMode == 2) 2 else 1)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), if (auto) 0 else if (anaMode == 0) 3 else anaMode)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uD"), 1)
         val eye = GLES20.glGetUniformLocation(prog, "uEye")
         fun one(content: Int) {
@@ -321,6 +321,11 @@ void main() {
     if (uPacking == 3) {
         vec3 own = ownMask(); vec3 other = vec3(1.0) - own;
         if (uMode == 2) c = vec3(sig(c, own));
+        else if (uMode == 3) {
+            // simple colour: each eye's brightness, with the overall tint of the frame laid back over it
+            vec3 chroma = c - vec3(dot(c, vec3(0.299, 0.587, 0.114)));
+            c = clamp(vec3(sig(c, own)) + chroma, 0.0, 1.0);
+        }
         else {
             float d = uMode == 0 ? (texture2D(uD, uv).r - 0.5) * 26.0 : 0.0;
             c = c * own + px(uv + vec2(baseShift() + d * uStep, 0.0)) * other;

@@ -62,20 +62,25 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Anaglyph in colour, matched per spot rather than guessed (0.11.2)
 - TrueHD silence fix, dialogue fix for 5.1 files
 
+## Done in 0.12.0
+
+- Network shares (SMB): discs and video files straight off a computer or NAS, no copying
+
 ## Next
+
+- **HDR tone mapping options** for HDR10 and HLG files, with a choice of curves, a brightness target and dithering so gradients don't band.
 
 - **More subtitles.** Load an .srt next to the file, then search online for one (OpenSubtitles style) from inside the player. This needs text subtitles for video files first, which is the item below.
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
 - Subtitles and the pointer for video files, now that they can go through the app's renderer.
-- HDR through the app renderer.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.
 
 ## Later
 
-- **Network playback.** SMB first, since that's what most home servers and NAS boxes speak. FTP and WebDAV after that.
+- **More network options.** FTP and WebDAV, and browsing for computers on the network instead of typing an address.
 - **Plex.** Bigger job. Browsing is easy enough, but getting it to hand over the original 3D file untouched is the real work.
 - Surround sound output instead of a stereo mixdown.
 
