@@ -26,6 +26,8 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Chapters, seeking, and resume where you left off
 - Tap the screen to show or hide the controls. Double tap to play/pause, double tap the sides to skip, pinch and drag to move the screen.
 - A lock for hand controls, so a stray pinch doesn't move anything
+- Look at your left hand and pinch to flip follow on or off
+- VR video you can turn with a pinch and drag, and zoom with two hands
 - A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark, and the menus can wear them too.
 
 ## What it doesn't do

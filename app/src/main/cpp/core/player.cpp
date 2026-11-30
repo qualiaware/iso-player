@@ -711,7 +711,14 @@ void Player::audioLoop() {
                 av_channel_layout_copy(&inl, &frame->ch_layout);
                 if (inl.order == AV_CHANNEL_ORDER_UNSPEC) av_channel_layout_default(&inl, frame->ch_layout.nb_channels);
                 swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, 48000, &inl, (AVSampleFormat)frame->format, frame->sample_rate, 0, nullptr);
-                if (!swr || swr_init(swr) < 0) { if (swr) swr_free(&swr); continue; }
+                if (!swr || swr_init(swr) < 0) {
+                    // a layout the mixer has no recipe for: treat the channels as the usual arrangement for that count
+                    if (swr) swr_free(&swr);
+                    av_channel_layout_uninit(&inl);
+                    av_channel_layout_default(&inl, frame->ch_layout.nb_channels);
+                    swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, 48000, &inl, (AVSampleFormat)frame->format, frame->sample_rate, 0, nullptr);
+                    if (!swr || swr_init(swr) < 0) { if (swr) swr_free(&swr); LOGI("audio: no way to mix %d channels", frame->ch_layout.nb_channels); continue; }
+                }
                 swrRate = frame->sample_rate; swrFmt = frame->format; swrCh = frame->ch_layout.nb_channels;
             }
             int maxOut = (int)av_rescale_rnd(swr_get_delay(swr, frame->sample_rate) + frame->nb_samples, 48000, frame->sample_rate, AV_ROUND_UP) + 32;
@@ -768,7 +775,13 @@ void Player::audioLoop() {
             if (!codec) { LOGI("no decoder for audio coding 0x%02x", coding); continue; }
             ctx = avcodec_alloc_context3(codec);
             ctx->pkt_timebase = AVRational{1, 90000};
-            if (avcodec_open2(ctx, codec, nullptr) < 0) { avcodec_free_context(&ctx); continue; }
+            // TrueHD carries a ready-made stereo presentation next to the 5.1/7.1 one. Asking for it means the decoder
+            // only unpacks two channels instead of eight, and no layout is ever too exotic to mix down.
+            AVDictionary* opts = nullptr;
+            if (id == AV_CODEC_ID_TRUEHD) av_dict_set(&opts, "downmix", "stereo", 0);
+            int opened = avcodec_open2(ctx, codec, &opts);
+            av_dict_free(&opts);
+            if (opened < 0) { avcodec_free_context(&ctx); continue; }
             if (id != AV_CODEC_ID_PCM_BLURAY) parser = av_parser_init(id);
             mySerial = 0;
         }

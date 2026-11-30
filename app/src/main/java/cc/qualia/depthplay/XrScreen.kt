@@ -10,6 +10,9 @@ import android.util.Log
 import android.view.Surface
 import android.view.View
 import androidx.xr.arcore.ArDevice
+import androidx.xr.arcore.Hand
+import androidx.xr.arcore.HandJointType
+import androidx.xr.runtime.HandTrackingMode
 import androidx.xr.arcore.TrackingState
 import androidx.xr.runtime.Config
 import androidx.xr.runtime.DeviceTrackingMode
@@ -87,6 +90,49 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc; dome = isDome; domeFov = fov.coerceIn(90f, 360f); fisheye = fish
     }
 
+    // How a VR dome is being looked at: turned by hand, and pushed away (small, like a little planet) or pulled in (bigger, wrapping further round).
+    private var domeYaw = 0f; private var domePitch = 0f; private var domePush = 0f; private var domePush0 = 0f
+    private var domeKey = ""
+    val domeMoved: Boolean get() = domeYaw != 0f || domePitch != 0f || domePush != 0f
+    private fun domePose(): Pose = Pose(head + forward * domePush,
+        facing() * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), domeYaw) * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), domePitch))
+    fun reposeDome() { try { if (builtKind >= 3) root?.setPose(domePose()) } catch (t: Throwable) { } }
+    fun resetDome(zoomToo: Boolean = true) { domeYaw = 0f; domePitch = 0f; if (zoomToo) domePush = 0f; reposeDome() }
+
+    // Hand tracking is only switched on while it is wanted, and the hand is only looked at a few times a second.
+    private var handsOn = false; private var pinched = false; private var handsFailed = false
+    private fun applyConfig() {
+        val s = session ?: return
+        try { s.configure(Config(deviceTracking = DeviceTrackingMode.SPATIAL_LAST_KNOWN, handTracking = if (handsOn) HandTrackingMode.BOTH else HandTrackingMode.DISABLED)) }
+        catch (e: Throwable) {
+            note("tracking config: $e"); if (handsOn) handsFailed = true; handsOn = false
+            try { s.configure(Config(deviceTracking = DeviceTrackingMode.SPATIAL_LAST_KNOWN)) } catch (e2: Throwable) { note("no device tracking: $e2") }
+        }
+    }
+    fun setHands(on: Boolean) { if (on == handsOn || (on && handsFailed)) return; handsOn = on; pinched = false; applyConfig() }
+    val handsActive: Boolean get() = handsOn
+
+    /** True once for each pinch of the left hand made while the viewer is looking at that hand. */
+    fun leftPinch(): Boolean {
+        val s = session ?: return false
+        if (!handsOn) return false
+        return try {
+            val st = Hand.left(s)?.state?.value ?: return false
+            if (st.trackingState != TrackingState.TRACKING) { pinched = false; return false }
+            val j = st.handJoints
+            val a = j[HandJointType.THUMB_TIP]?.translation ?: return false
+            val b = j[HandJointType.INDEX_TIP]?.translation ?: return false
+            val palm = j[HandJointType.PALM]?.translation ?: return false
+            val d = (a - b).length
+            val was = pinched
+            if (d < 0.022f) pinched = true else if (d > 0.045f) pinched = false
+            if (!pinched || was) return false
+            val dev = ArDevice.getInstance(s).state.value.devicePose       // same space as the hand joints
+            val to = palm - dev.translation
+            to.length > 0.08f && to.length < 0.9f && angle(dev.forward, to) < 24f
+        } catch (t: Throwable) { false }
+    }
+
     /** Where the viewer and the screen are, so a mode that moves the screen can put it back afterwards. */
     class Place(val head: Vector3, val forward: Vector3)
     fun place() = Place(head, forward)
@@ -153,10 +199,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     }
 
     /** Head position is only used to put the screen in front of the viewer; without it the app window is the reference. */
-    fun configureTracking() {
-        val s = session ?: return
-        try { s.configure(Config(deviceTracking = DeviceTrackingMode.SPATIAL_LAST_KNOWN)) } catch (e: Throwable) { note("no device tracking: $e") }
-    }
+    fun configureTracking() { applyConfig() }
 
     fun canShow3D(): Boolean = session?.scene?.spatialCapabilities?.contains(SpatialCapability.SPATIAL_3D_CONTENT) == true
     fun enterFullSpace() { try { session?.scene?.requestFullSpaceMode() } catch (e: Throwable) { note("full space: $e") } }
@@ -179,6 +222,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     /** Remember where the viewer is and which way they are looking; the screen is laid out relative to that. */
     fun recenter() {
         val s = session ?: return
+        domeYaw = 0f; domePitch = 0f
         var ok = false
         val p = headPose()
         if (p != null && p.forward.length > 0.5f) {
@@ -222,15 +266,9 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun floats(n: Int) = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
     // Texture coordinates for a custom mesh. s runs left to right and t top to bottom across one eye's picture.
-    // The system lays the picture onto a custom mesh flipped both ways and with the two halves of a packed frame
-    // the other way round. Discs get the halves fixed when the frame is drawn; for packed files the coordinates
-    // reach across into the other half instead.
-    private fun uvFor(s: Float, t: Float, right: Boolean, st: Settings): Pair<Float, Float> {
-        val sbs = stereo == SurfaceEntity.StereoMode.SIDE_BY_SIDE; val tb = stereo == SurfaceEntity.StereoMode.TOP_BOTTOM
-        if (disc) return (if (st.meshVariant != 0) s else 1f - s) to (1f - t)
-        if (st.meshVariant != 0 || !(sbs || tb)) return (1f - s) to (1f - t)
-        return if (sbs) (if (right) -s else 2f - s) to (1f - t) else (1f - s) to (if (right) -t else 2f - t)
-    }
+    // The system lays the picture onto a custom mesh flipped both ways, so the coordinates are flipped back here.
+    // Coordinates outside 0..1 draw nothing at all, so there is no reaching across into the other eye's half.
+    private fun uvFor(s: Float, t: Float, right: Boolean, st: Settings): Pair<Float, Float> = (if (st.meshVariant != 0) s else 1f - s) to (1f - t)
 
     // A sheet of nu by nv cells; at(a, b) gives position x, y, z and picture s, t for a and b in 0..1.
     private fun gridMesh(nu: Int, nv: Int, st: Settings, at: (Float, Float) -> FloatArray): SurfaceEntity.Shape {
@@ -310,18 +348,20 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 e
             }
             builtKind = kind
+            domeKey = if (kind == 4) "$domeFov/$fisheye/${st.meshVariant}" else ""
             created = facets.map { it.getSurface() }.toTypedArray()
         }
         root?.setPose(Pose(centre(st), facing()))
         facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
-        if (builtKind >= 3) root?.setPose(Pose(head, facing()))      // the dome is centred on the viewer
+        if (builtKind >= 3) root?.setPose(domePose())      // the dome is centred on the viewer, unless it has been pushed or turned
         if (builtKind != 2 && builtKind != 4) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
         when (builtKind) {
             3 -> { }
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
             4 -> {
-                try { facets[0].shape = domeMesh(st) } catch (t: Throwable) { note("dome: $t") }
+                val key = "$domeFov/$fisheye/${st.meshVariant}"
+                if (key != domeKey) { try { facets[0].shape = domeMesh(st); domeKey = key } catch (t: Throwable) { note("dome: $t") } }
                 ensureProxy(s, FloatSize2d(80f, 80f), -(DOME_RADIUS + 0.5f))
             }
             2 -> {
@@ -419,9 +459,9 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             InputEvent.Action.DOWN -> {
                 ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
                 if (events.locked()) startHold(ev, st)
-                else if (ptrs.size == 2 && st.easyControls && !dome) {
+                else if (ptrs.size == 2 && st.easyControls) {
                     val l = ptrs.values.toList()
-                    resizeSep0 = angle(l[0].dir0, l[1].dir0).coerceAtLeast(1f); resizeW0 = st.width
+                    resizeSep0 = angle(l[0].dir0, l[1].dir0).coerceAtLeast(1f); resizeW0 = st.width; domePush0 = domePush
                     l.forEach { it.moved = true; it.dragging = false }
                 }
             }
@@ -439,6 +479,25 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                     }
                 }
                 if (events.locked()) return
+                if (dome) {
+                    if (ptrs.size == 2 && st.easyControls && resizeSep0 > 0f) {
+                        // two hands: apart pulls the dome in around you, together pushes it away into a little planet
+                        val dirs = ptrs.entries.map { if (it.key == key) ev.direction else (lastDir[it.key] ?: it.value.dir0) }
+                        val sep = angle(dirs[0], dirs[1]).coerceAtLeast(1f)
+                        domePush = (domePush0 - DOME_RADIUS * 1.2f * kotlin.math.ln(sep / resizeSep0)).coerceIn(-DOME_RADIUS * 0.8f, DOME_RADIUS * 2.5f)
+                        reposeDome()
+                    } else if (p.moved && ptrs.size == 1 && st.easyControls) {
+                        // one hand, pinched and dragged: the video turns with the hand
+                        val a = lastDir[key] ?: p.dir0; val b = ev.direction
+                        fun yaw(d: Vector3) = Math.toDegrees(kotlin.math.atan2(d.x.toDouble(), -d.z.toDouble())).toFloat()
+                        fun pitch(d: Vector3) = Math.toDegrees(kotlin.math.asin((d.y / d.length.coerceAtLeast(0.001f)).toDouble().coerceIn(-1.0, 1.0))).toFloat()
+                        var dy = yaw(b) - yaw(a); if (dy > 180f) dy -= 360f; if (dy < -180f) dy += 360f
+                        domeYaw -= dy * 1.5f; domePitch = (domePitch + (pitch(b) - pitch(a)) * 1.5f).coerceIn(-80f, 80f)
+                        reposeDome()
+                    }
+                    lastDir[key] = ev.direction
+                    return
+                }
                 if (ptrs.size == 2 && st.easyControls && resizeSep0 > 0f) {
                     val dirs = ptrs.entries.map { if (it.key == key) ev.direction else (lastDir[it.key] ?: it.value.dir0) }
                     val sep = angle(dirs[0], dirs[1])
@@ -680,7 +739,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null
         try { catcher?.dispose() } catch (t: Throwable) { }; catcher = null
         try { root?.dispose() } catch (t: Throwable) { }
-        root = null; builtKind = -1
+        root = null; builtKind = -1; domeKey = ""
         ptrs.clear(); lastDir.clear()
     }
 

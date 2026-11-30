@@ -53,7 +53,11 @@ FN(jlong, ffaCreate)(JNIEnv* env, jobject, jstring jname) {
     FfAudio* a = new FfAudio();
     a->id = id;
     a->ctx = avcodec_alloc_context3(codec);
-    if (!a->ctx || avcodec_open2(a->ctx, codec, nullptr) < 0) { if (a->ctx) avcodec_free_context(&a->ctx); delete a; return 0; }
+    AVDictionary* opts = nullptr;
+    if (id == AV_CODEC_ID_TRUEHD) av_dict_set(&opts, "downmix", "stereo", 0);     // decode the stereo presentation, not all eight channels
+    int opened = a->ctx ? avcodec_open2(a->ctx, codec, &opts) : -1;
+    av_dict_free(&opts);
+    if (opened < 0) { if (a->ctx) avcodec_free_context(&a->ctx); delete a; return 0; }
     if (id == AV_CODEC_ID_TRUEHD) a->parser = av_parser_init(id);    // samples arrive as several access units stuck together
     a->frame = av_frame_alloc(); a->pkt = av_packet_alloc();
     return (jlong)a;

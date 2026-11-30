@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -68,7 +69,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.10.1"
+private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
+private const val VERSION = "0.10.2"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -116,6 +118,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var shelf by mutableStateOf(setOf<String>())
     private var coverTick by mutableStateOf(0)
     private var thumbJob: Job? = null
+    private var privFolders by mutableStateOf(setOf<String>())
+    private var barNote by mutableStateOf<String?>(null)
+    private var lastScroll = 0L
     // video files (anything that isn't a disc image) play through the system decoders
     private var exo: ExoPlayer? = null
     private var fileLayout by mutableStateOf(0)       // 0 auto, 1 2D, 2 full SBS, 3 half SBS, 4 full over-under, 5 half over-under, 6 MV-HEVC
@@ -137,12 +142,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         settings = store.loadSettings()
         recents = store.recents()
         folders = store.folders()
-        hidden = store.set("hidden"); shelf = store.set("private")
+        hidden = store.set("hidden"); shelf = store.set("private"); privFolders = store.set("privFolders")
         rescan()
         xr = XrScreen(this, this)
         xr.init()
         xr.onSystemRecenter { if (playingTitle != null) lifecycleScope.launch { delay(350); doRecenter() } }
-        if (checkSelfPermission(HEAD_TRACKING) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(HEAD_TRACKING), 1)
+        val want = listOf(HEAD_TRACKING, HAND_TRACKING).filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+        if (want.isNotEmpty()) requestPermissions(want.toTypedArray(), 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // The screen-settings drawer lives in a panel of its own, so it can be turned toward the viewer.
         try {
@@ -220,6 +226,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun openUri(uri: Uri, resume: Store.Recent?, autoPlay: Boolean) {
         if (busy) return
+        if (privateView && uri.toString() !in shelf) { shelf = shelf + uri.toString(); store.putSet("private", shelf) }
         val nm = displayName(uri)
         if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (contentResolver.getType(uri) ?: "").startsWith("video/"))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
         closeDisc()
@@ -256,7 +263,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** Looks through the chosen folders (and a few levels of subfolders) for .iso files. */
     private fun rescan() {
-        val list = folders
+        val list = folders; val priv = privFolders
+        val fromPriv = java.util.Collections.synchronizedSet(HashSet<String>())
         lifecycleScope.launch {
             scanned = withContext(Dispatchers.IO) {
                 val out = ArrayList<Pair<String, String>>()
@@ -268,7 +276,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             while (c.moveToNext() && out.size < 500) {
                                 val id = c.getString(0); val name = c.getString(1) ?: ""; val mime = c.getString(2)
                                 if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 3) walk(id, depth + 1) }
-                                else if (name.endsWith(".iso", true) || store.isVideo(name)) out.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString() to name)
+                                else if (name.endsWith(".iso", true) || store.isVideo(name)) { val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(); out.add(u to name); if (f in priv) fromPriv.add(u) }
                             }
                         }
                     }
@@ -276,6 +284,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 } catch (e: Exception) { }
                 out
             }
+            // what turns up in a folder added from the private shelf goes onto the shelf, once; moving a title back sticks
+            val seen = store.set("privSeen"); val fresh = fromPriv.toSet() - seen
+            if (fresh.isNotEmpty()) { shelf = shelf + fresh; store.putSet("private", shelf); store.putSet("privSeen", seen + fresh) }
             fetchCovers()
         }
     }
@@ -327,12 +338,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun addFolder(uri: Uri) {
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+        if (privateView) { privFolders = privFolders + uri.toString(); store.putSet("privFolders", privFolders) }
         folders = (folders + uri.toString()).distinct(); store.setFolders(folders); rescan()
     }
 
     private fun removeFolder(f: String) {
         try { contentResolver.releasePersistableUriPermission(Uri.parse(f), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-        folders = folders - f; store.setFolders(folders); rescan()
+        folders = folders - f; store.setFolders(folders)
+        if (f in privFolders) { privFolders = privFolders - f; store.putSet("privFolders", privFolders) }
+        rescan()
     }
 
     private fun folderLabel(f: String): String = Uri.decode(f).substringAfterLast(':').ifBlank { "Storage" }
@@ -402,7 +416,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             else -> SurfaceEntity.StereoMode.MONO
         }
         xr.setFormat(mode, asp, false, l == 7 || l == 8, settings.domeFov, settings.fisheye)
-        if (l == 7 || l == 8) { stopGazing(); stopFollowing(false) }      // a dome stays put around the viewer
+        if (l == 7 || l == 8) stopFollowing(false)      // a dome doesn't do HUD follow
         fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "")
         if (screenReady && playingTitle != null) {
             if (xr.needsRebuild(settings)) x.clearVideoSurface()
@@ -554,6 +568,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun stopPlayback() {
         if (playingTitle == null) return
         gazing = false; gazeJob?.cancel(); gazeJob = null; xr.onDrop = null
+        xr.setHands(false); xr.resetDome()
         stopFollowing(false)
         pop = 0; xr.barExtra = 0
         saveResume()
@@ -566,6 +581,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
         fetchCovers()
+    }
+
+    private fun note(text: String) { barNote = text; lifecycleScope.launch { delay(4500); if (barNote == text) barNote = null } }
+
+    private fun toggleFollow() { if (following) { stopFollowing(); note("Follow off") } else if (!xr.domeMode) { startFollowing(); note("Follow on") } }
+
+    /** Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip. */
+    private fun onScroll(dx: Float, dy: Float) {
+        val now = System.currentTimeMillis()
+        if (now - lastScroll < 350 || playingTitle == null) return
+        if (kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f) { lastScroll = now + 400; if (dy < 0 && following) toggleFollow() else if (dy > 0 && !following) toggleFollow() }
+        else if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) { lastScroll = now; seekTo(positionMs + if (dx > 0) 10_000 else -10_000) }
     }
 
     private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; pbPlay(isPlaying) }
@@ -587,14 +614,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun toggleGaze() {
         if (playingTitle == null) return
         if (gazing) { stopGazing(); return }
-        if (xr.domeMode) { doRecenter(); return }
         stopFollowing()
+        if (xr.domeMode) xr.resetDome(false)
         gazing = true
         xr.onDrop = { stopGazing() }
         gazeJob = lifecycleScope.launch {
             while (gazing) {
                 xr.setCatcher(true)
-                if (xr.gazeStep()) { xr.layout(settings); if (controlsShown) xr.placeControls(true, drawerOpen) }
+                if (xr.gazeStep()) { if (xr.domeMode) xr.reposeDome() else xr.layout(settings); if (controlsShown) xr.placeControls(true, drawerOpen) }
                 delay(16)
             }
         }
@@ -642,6 +669,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun seekTo(ms: Long) {
         val t = playingTitle ?: return
+        exo?.let { if (!it.isCurrentMediaItemSeekable) { note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one."); return } }
         val target = ms.coerceIn(0, (t.durationMs - 2000).coerceAtLeast(0))
         pbSeek(target); positionMs = target
     }
@@ -668,6 +696,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         if (JSONObject(js).optLong("stalls") >= 3) { escalated = true; Native.setDecoderThreads(engine, -1) }
                     }
                     if (++tick % 40 == 0) saveResume()
+                }
+            }
+            // look at the left hand and pinch: follow on or off. Tracking is only on during a flat movie, and checked a few times a second.
+            LaunchedEffect(settings.handToggle) {
+                while (true) {
+                    xr.setHands(settings.handToggle && !xr.domeMode && checkSelfPermission(HAND_TRACKING) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    if (xr.handsActive && !locked && xr.leftPinch()) toggleFollow()
+                    delay(if (xr.handsActive) 110 else 1500)
                 }
             }
             PlayerUi(t)
@@ -919,7 +955,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
             Text("Every .iso and video file in these folders (and their subfolders) shows up in the library.", color = dim, fontSize = 13.sp)
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
-            folders.forEach { f ->
+            folders.filter { (it in privFolders) == privateView }.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
@@ -952,8 +988,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Pinch with both hands and pull apart: resize (experimental)",
                     "When locked, pinch and hold on the picture until the ring fills to unlock",
                     "Recenter: the screen follows your view, pinch anywhere to drop it there",
-                    "Follow (the eye): the screen keeps its spot in your view and remembers it for next time").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                    "Follow (the eye): the screen keeps its spot in your view and remembers it for next time",
+                    "Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip 10 seconds",
+                    "VR video: pinch and drag to turn it, two hands apart or together to zoom").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
+            Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Decoder", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
@@ -972,7 +1011,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun PlayerUi(t: Title) {
         LaunchedEffect(pop, popTouch) { if (pop != 0) { delay(10_000); showPop(0) } }       // the little slider puts itself away
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val e = awaitPointerEvent(PointerEventPass.Initial)
+                    if (e.type == PointerEventType.Scroll && !(drawerOpen && !xr.drawerDetached)) e.changes.firstOrNull()?.scrollDelta?.let { onScroll(it.x, it.y) }
+                }
+            }
+        }) {
             if (!controlsShown) return@BoxWithConstraints
             val inWindow = drawerOpen && !xr.drawerDetached
             val popOn = pop != 0 && !inWindow
@@ -985,6 +1031,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
                 }
             }
+            barNote?.let { Text(it, Modifier.align(Alignment.TopCenter).padding(top = 4.dp).background(Color(0xE6000000), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 5.dp), color = Color.White, fontSize = 13.sp, maxLines = 1) }
             // while the screen is being carried, a pinch on the bar drops it too, whatever button is underneath
             if (gazing) Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { stopGazing() })
         }
@@ -1193,6 +1240,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text(fileInfo, fontSize = 12.sp, color = dim)
                     layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
                     if (xr.domeMode) {
+                        Text("Pinch and drag turns the video. Two hands apart pulls it in around you, together shrinks it to a little planet.", fontSize = 12.sp, color = dim)
+                        Row { Pill("Reset view") { xr.resetDome() } }
                         Text("How wide the video was shot", fontSize = 13.sp, color = skin.text)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(180f, 190f, 200f, 220f, 360f).forEach { f -> Pill("%d°".format(f.toInt()), s.domeFov == f) { applySettings(s.copy(domeFov = f)); applyFileLayout() } } }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
