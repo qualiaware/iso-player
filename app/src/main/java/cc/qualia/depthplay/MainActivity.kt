@@ -70,12 +70,12 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.12.1"
+private const val VERSION = "0.12.2"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
 
-private data class Item(val uri: String, val name: String, val recent: Store.Recent?, val dir: String = "")
+private data class Item(val uri: String, val name: String, val recent: Store.Recent?, val dir: String = "", val title: String = name.substringBeforeLast('.'))
 
 class MainActivity : ComponentActivity(), ScreenEvents {
     private lateinit var store: Store
@@ -119,6 +119,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var coverTick by mutableStateOf(0)
     private var thumbJob: Job? = null
     private var netBusy by mutableStateOf(false)
+    private var names by mutableStateOf(mapOf<String, String>())     // library names the person chose; files stay as they are
+    private var renaming by mutableStateOf<Item?>(null)
+    private var fileSwap by mutableStateOf(false)                    // eye order for the video file that's playing, remembered per file
     private var netServers by mutableStateOf(mapOf<String, Net.Server>())
     private var netSources by mutableStateOf(listOf<Net.Source>())
     private var scanDirs by mutableStateOf(mapOf<String, String>())   // file -> folder path, for sources that keep their folders
@@ -170,6 +173,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
         keepFolders = store.set("keepFolders")
+        names = store.map("names")
         hidden = store.set("hidden"); shelf = store.set("private"); privFolders = store.set("privFolders")
         rescan()
         xr = XrScreen(this, this)
@@ -454,12 +458,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun items(): List<Item> {
         val byUri = recents.associateBy { it.uri }; val byName = recents.associateBy { it.name }
-        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], scanDirs[u] ?: "") }.toMutableList()
+        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
-        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it)) }
+        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it, "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
         val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 }
         return when (settings.sortBy) {
-            1 -> vis.sortedBy { it.name.lowercase() }
+            1 -> vis.sortedBy { it.title.lowercase() }
             2 -> vis.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindOf(it.name)) }.thenBy { it.name.lowercase() })
             else -> vis.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
         }
@@ -484,6 +488,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU", "Anaglyph")
 
     /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
+    private fun saveFileOpts() {
+        val u = discUri?.toString() ?: return
+        val all = store.map("fileOpts")
+        store.putMap("fileOpts", if (fileLayout == 0 && !fileSwap) all - u else all + (u to "$fileLayout,${if (fileSwap) 1 else 0}"))
+    }
+
     private fun resolvedLayout(): Int = if (fileLayout != 0) fileLayout else guessLayout(fileName, vidW, vidH, vidMv)
 
     private fun guessLayout(name: String, vidW: Int, vidH: Int, vidMv: Boolean): Int {
@@ -517,14 +527,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         var mode = when (l) {
             2, 3, 7 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
             4, 5, 8 -> SurfaceEntity.StereoMode.TOP_BOTTOM
-            6 -> if (settings.swapEyes != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
+            6 -> if (fileSwap != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
         xr.setFormat(mode, asp, false, dome, settings.domeFov, settings.fisheye)
         val custom = xr.customShape(settings)
         // The app's own renderer steps in where the system can't do the job: anaglyph, swapped eyes, and packed 3D on a
         // curved sheet or custom dome (the system shows those with the eyes the wrong way round).
-        val app = vidW > 0 && l != 6 && when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || settings.swapEyes)) }
+        val app = vidW > 0 && l != 6 && when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || fileSwap)) }
         var px: androidx.xr.runtime.math.IntSize2d? = null
         if (app) {
             val g = gl ?: FileGl().takeIf { it.start() }?.also { gl = it }
@@ -532,7 +542,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val two = packed || l == 9
                 val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
                 g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
-                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = anaShader(); g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
+                g.twoEyes = two; g.swap = two && (fileSwap != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = anaShader(); g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
                 mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
                 px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
                 g.redraw()
@@ -555,11 +565,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
+        if (playingTitle == null) xr.rememberHome()
         val p = ExoPlayer.Builder(this, PlayerRenderers(this)).apply {
             if (Net.isNet(uri)) setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(Net.Factory()))
         }.build()
         exo = p; discUri = uri; fileName = name; discName = name
-        fileLayout = 0; fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
+        fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
+        // the 3D layout and eye order picked for this file last time
+        store.map("fileOpts")[uri.toString()]?.split(',').let { o -> fileLayout = o?.getOrNull(0)?.toIntOrNull() ?: 0; fileSwap = o?.getOrNull(1) == "1" }
         p.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(vs: VideoSize) {
                 if (exo !== p || vs.width == 0) return
@@ -626,7 +639,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     // While the screen is following, its size and distance are the follow placement; the everyday ones are what gets stored.
     private fun persist(n: Settings = settings) {
         val pre = preFollow?.second
-        store.saveSettings(if (following && pre != null) n.copy(distance = pre.distance, width = pre.width, height = pre.height) else n)
+        store.saveSettings(if (following && pre != null) n.copy(distance = pre.distance, width = pre.width, height = pre.height, roomDim = pre.roomDim, followDim = n.roomDim) else n)
     }
 
     private fun rememberHud() {
@@ -660,6 +673,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun startTitle(t: Title, startMs: Long, audio: Int, sub: Int) {
         if (engine == 0L) return
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
+        if (playingTitle == null) xr.rememberHome()
         xr.setFormat(SurfaceEntity.StereoMode.SIDE_BY_SIDE, 16f / 9f, true)
         audioIdx = if (t.audio.isEmpty()) -1 else audio.coerceIn(0, t.audio.size - 1)
         subIdx = if (sub in t.subs.indices) sub else -1
@@ -706,6 +720,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.dispose()
         xr.restoreWindow()
         xr.enterHomeSpace()
+        lifecycleScope.launch { for (t in listOf(150L, 250L, 400L, 700L)) { delay(t); if (playingTitle == null) xr.reHome() } }
         playingTitle = null; isPlaying = false; locked = false
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
@@ -779,11 +794,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val s = settings
         preFollow = xr.place() to s
         following = true
+        // follow brings its own dim setting (see-through unless changed while following)
         if (s.hudSet) {
-            settings = s.copy(distance = s.hudDist, width = s.hudWidth, height = 0f)
+            settings = s.copy(distance = s.hudDist, width = s.hudWidth, height = 0f, roomDim = s.followDim)
             xr.beginFollow(Vector3(s.hudX, s.hudY, s.hudZ))
-            applySettings(settings, true)
-        } else xr.beginFollow()
+        } else { settings = s.copy(roomDim = s.followDim); xr.beginFollow() }
+        applySettings(settings, true)
         // HUD mode: gestures only. Tap the picture if you want the bar back; it follows along too.
         controlsShown = false; xr.placeControls(false, drawerOpen)
         followJob = lifecycleScope.launch {
@@ -800,7 +816,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         rememberHud()
         val pre = preFollow
         following = false; followJob?.cancel(); followJob = null; preFollow = null
-        if (pre != null) { xr.restore(pre.first); settings = settings.copy(distance = pre.second.distance, width = pre.second.width, height = pre.second.height) }
+        if (pre != null) { xr.restore(pre.first); settings = settings.copy(distance = pre.second.distance, width = pre.second.width, height = pre.second.height, roomDim = pre.second.roomDim, followDim = settings.roomDim) }
         store.saveSettings(settings)
         if (showControls && playingTitle != null) { applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen) }
     }
@@ -858,6 +874,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
+                            renaming?.let { RenameForm(it) }
                         }
                     }
                 }
@@ -969,6 +986,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Text("${selected.size} selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
                 Pill("Remove from library") { removeSelected() }
                 Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
+                if (selected.size == 1) Pill("Rename") { renaming = all.firstOrNull { it.uri in selected } }
                 Pill("Select all") { selected = all.map { it.uri }.toSet() }
                 Pill("Cancel") { endSelect() }
             } else Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1028,7 +1046,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                     if (!selecting) Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, OVERLAY) { details(it) } }
                                 }
                                 Spacer(Modifier.height(6.dp))
-                                Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                                 Text(status(it), color = dim, fontSize = 12.sp)
                             }
                         }
@@ -1041,7 +1059,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Cover(it.recent?.uri ?: it.uri, it.name, Modifier.width(112.dp).height(63.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(it.name.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(status(it), color = dim, fontSize = 13.sp)
                         }
                         if (!selecting) IconBtn(Ic.info, "Details", 44.dp) { details(it) }
@@ -1054,6 +1072,26 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Spacer(Modifier.width(10.dp)); Text("Always resume", fontSize = 15.sp)
             }
         }
+    }
+
+    /** A name for the library only. The file keeps its own name. */
+    @Composable
+    private fun RenameForm(it: Item) {
+        var t by remember(it) { mutableStateOf(it.title) }
+        fun done(v: String?) {
+            names = if (v.isNullOrBlank() || v == it.name.substringBeforeLast('.')) names - it.uri else names + (it.uri to v.trim())
+            store.putMap("names", names); renaming = null; endSelect()
+        }
+        AlertDialog(onDismissRequest = { renaming = null },
+            title = { Text("Rename") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(t, { t = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Only changes the name in ISO Player. The file is left alone. File name: ${it.name}", color = dim, fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { done(t) }) { Text("Save") } },
+            dismissButton = { Row { if (it.uri in names) TextButton(onClick = { done(null) }) { Text("Use the file name") }; TextButton(onClick = { renaming = null }) { Text("Cancel") } } })
     }
 
     /** Log in to a computer. Remembered (password encrypted) once it connects. */
@@ -1577,7 +1615,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (fileMode) {
                     Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(fileInfo, fontSize = 12.sp, color = dim)
-                    layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
+                    layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; saveFileOpts(); applyFileLayout() } } } }
                     if (resolvedLayout() == 9) {
                         Text("Anaglyph glasses it was made for", fontSize = 13.sp, color = skin.text)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v)); pushAna() } } }
@@ -1610,7 +1648,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                     Text("Shape", fontSize = 13.sp, color = skin.text)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Auto", "16:9", "1.85", "2.39", "4:3").forEachIndexed { v, n -> Pill(n, fileAspect == v) { fileAspect = v; applyFileLayout() } } }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes", s.swapEyes) { applySettings(s.copy(swapEyes = !s.swapEyes)); applyFileLayout() } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes", fileSwap) { fileSwap = !fileSwap; saveFileOpts(); applyFileLayout() } }
                     if (fileApp) Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt()), true) { s.copy(brightness = it) }
                     Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 } else {
@@ -1626,7 +1664,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
                 Spacer(Modifier.height(8.dp))
                 Text("Subtitles", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Adjust("Depth", s.subDepth, Settings().subDepth, -1f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
+                Adjust("Depth", s.subDepth, Settings().subDepth, -3f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
                 Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
                 Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -673,7 +673,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 dp?.setEnabled(false)
                 return
             }
-            if (homePose == null) try { homePose = panel.getPose(); homeScale = panel.getScale().takeIf { it > 0.01f } ?: 1f } catch (t: Throwable) { }
+            if (homePose == null) rememberHome()
             if (mPerPx == 0f) { val px = panel.sizeInPixels; mPerPx = if (px.width > 0) panel.size.width / px.width else 0.0007f }
             val wPx = if (drawer && dp == null) BAR_W + DRAWER_W else BAR_W
             val hPx = if (drawer && dp == null) DRAWER_H else BAR_H + barExtra
@@ -709,6 +709,19 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         } catch (t: Throwable) { note("controls: $t") }
     }
 
+    /** Notes where the app window is in the room, just before a movie borrows it as the control bar. */
+    fun rememberHome() {
+        val s = session ?: return
+        try { val p = s.scene.mainPanelEntity; homePose = p.getPose(Space.REAL_WORLD); homeScale = p.getScale().takeIf { it > 0.01f } ?: 1f } catch (t: Throwable) { }
+    }
+
+    /** Puts the app window back where it was in the room. Called again a few times after the switch back to Home Space, which moves it. */
+    fun reHome() {
+        val s = session ?: return
+        val hp = homePose ?: return
+        try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD) } catch (t: Throwable) { }
+    }
+
     fun restoreWindow() {
         val s = session ?: return
         try {
@@ -717,7 +730,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             try { drawerPanel?.setEnabled(false) } catch (t: Throwable) { }
             panel.sizeInPixels = IntSize2d(1700, 1000)
             try { panel.setScale(homeScale) } catch (t: Throwable) { }
-            homePose?.let { try { panel.setPose(it) } catch (t: Throwable) { } }
+            homePose?.let { try { panel.setPose(it, Space.REAL_WORLD) } catch (t: Throwable) { } }
             s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
         } catch (t: Throwable) { }
     }
