@@ -39,6 +39,10 @@ class FileGl {
     /** How the two eyes are packed in the file: 0 one picture, 1 side by side, 2 over-under, 3 red/cyan anaglyph. */
     @Volatile var packing = 0
     @Volatile var swap = false
+    /** Anaglyph glasses the file was made for: 0 red/cyan, 1 green/magenta, 2 amber/blue. */
+    @Volatile var anaType = 0
+    /** Anaglyph: put back the colour that can be guessed from the two tints, instead of plain black and white. */
+    @Volatile var anaColor = true
     @Volatile var brightness = 1f
     /** False draws one eye across the whole surface, for a flat 2D screen. */
     @Volatile var twoEyes = true
@@ -134,6 +138,8 @@ class FileGl {
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uM"), 1, false, mtx, 0)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uPacking"), packing)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uGain"), brightness)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uAna"), anaType)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uAnaColor"), if (anaColor) 1f else 0f)
         GLES20.glEnableVertexAttribArray(0); GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, QUAD)
         val eye = GLES20.glGetUniformLocation(prog, "uEye")
         if (twoEyes) for (e in 0..1) {
@@ -176,12 +182,22 @@ uniform mat4 uM;
 uniform int uPacking;
 uniform float uEye;
 uniform float uGain;
+uniform int uAna;
+uniform float uAnaColor;
 void main() {
     vec2 uv = vUv;
     if (uPacking == 1) uv.x = (uv.x + uEye) * 0.5;
     else if (uPacking == 2) uv.y = (uv.y + 1.0 - uEye) * 0.5;
     vec3 c = texture2D(uTex, (uM * vec4(uv, 0.0, 1.0)).xy).rgb;
-    if (uPacking == 3) { float g = uEye < 0.5 ? c.r : (c.g + c.b) * 0.5; c = vec3(g); }
+    if (uPacking == 3) {
+        // Each eye's picture is the brightness of its own tint. The colour that survives in the combined picture is
+        // laid back over both, which is right wherever the two eyes agree and fringes a little where they don't.
+        float l = uAna == 0 ? c.r : (uAna == 1 ? c.g : (c.r + c.g) * 0.5);
+        float r = uAna == 0 ? (c.g + c.b) * 0.5 : (uAna == 1 ? (c.r + c.b) * 0.5 : c.b);
+        float g = uEye < 0.5 ? l : r;
+        vec3 chroma = c - vec3(dot(c, vec3(0.299, 0.587, 0.114)));
+        c = clamp(vec3(g) + chroma * uAnaColor, 0.0, 1.0);
+    }
     gl_FragColor = vec4(c * uGain, 1.0);
 }"""
     }

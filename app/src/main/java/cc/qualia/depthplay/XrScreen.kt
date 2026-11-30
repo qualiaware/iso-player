@@ -633,6 +633,8 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     // ------------------------------------------------------------------ the control bar (the app's own window)
 
     private var mPerPx = 0f
+    // Where the app window sat, and how big, before the first movie borrowed it as a control bar. It goes back there every time.
+    private var homePose: Pose? = null; private var homeScale = 1f
     /** Extra pixels of window above the bar, for a small slider that pops up over the seek bar. */
     var barExtra = 0
     private var drawerPanel: PanelEntity? = null
@@ -671,6 +673,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 dp?.setEnabled(false)
                 return
             }
+            if (homePose == null) try { homePose = panel.getPose(); homeScale = panel.getScale().takeIf { it > 0.01f } ?: 1f } catch (t: Throwable) { }
             if (mPerPx == 0f) { val px = panel.sizeInPixels; mPerPx = if (px.width > 0) panel.size.width / px.width else 0.0007f }
             val wPx = if (drawer && dp == null) BAR_W + DRAWER_W else BAR_W
             val hPx = if (drawer && dp == null) DRAWER_H else BAR_H + barExtra
@@ -711,9 +714,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try {
             val panel = s.scene.mainPanelEntity
             panel.setAlpha(1f)
-            try { panel.setScale(1f) } catch (t: Throwable) { }
             try { drawerPanel?.setEnabled(false) } catch (t: Throwable) { }
             panel.sizeInPixels = IntSize2d(1700, 1000)
+            try { panel.setScale(homeScale) } catch (t: Throwable) { }
+            homePose?.let { try { panel.setPose(it) } catch (t: Throwable) { } }
             s.scene.spatialEnvironment.preferredPassthroughOpacity = 1f
         } catch (t: Throwable) { }
     }

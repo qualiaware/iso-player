@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.11.0"
+private const val VERSION = "0.11.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -123,6 +123,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var gl: FileGl? = null                    // the app's own renderer for video files, when it is in use
     private var fileApp by mutableStateOf(false)
     private var domeMoved by mutableStateOf(false)
+    private var sysVol by mutableStateOf(0.5f)         // the device's own media volume, 0..1
+    private val audio by lazy { getSystemService(AUDIO_SERVICE) as android.media.AudioManager }
+    private fun readVolume() { try { val mx = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1); sysVol = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).toFloat() / mx } catch (e: Exception) { } }
+    private fun writeVolume(v: Float) { try { val mx = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1); val i = Math.round(v * mx).coerceIn(0, mx); audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, i, 0); sysVol = i.toFloat() / mx } catch (e: Exception) { } }
     private var lastScroll = 0L
     // video files (anything that isn't a disc image) play through the system decoders
     private var exo: ExoPlayer? = null
@@ -434,7 +438,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val two = packed || l == 9
                 val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
                 g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
-                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness
+                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaColor = settings.anaColor
                 mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
                 px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
                 g.redraw()
@@ -516,9 +520,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun pushRender() {
         val s = settings
-        exo?.volume = s.volume.coerceIn(0f, 1f)
         if (engine == 0L) return
-        Native.setVolume(engine, s.volume)
         val swap = s.swapEyes != (s.curve >= 0.02f && xr.meshCurves)
         Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, swap, s.brightness, s.convergence / 100f,
             s.subDepth / 100f, s.subScale, s.subShift / 100f, s.zoom)
@@ -717,6 +719,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     delay(250)
                     val x = exo
                     domeMoved = xr.domeMode && xr.domeMoved
+                    readVolume()
                     if (x != null) { positionMs = x.currentPosition; if (settings.showStats) { stats = "{}"; diag = xr.diagnostics() }; if (++tick % 40 == 0) saveResume(); continue }
                     if (engine == 0L) break
                     positionMs = Native.position(engine)
@@ -1078,12 +1081,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun PopRow(k: Skin) {
         val curve = pop == 1; val vol = pop == 3
-        val v = if (curve) settings.curve else if (vol) settings.volume else settings.roomDim
+        val v = if (curve) settings.curve else if (vol) sysVol else settings.roomDim
         Row(Modifier.fillMaxWidth(0.5f).fillMaxHeight(0.88f).skinPanel(k, if (k === Skins[0]) 24.dp else k.radius).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
                 Icon(if (curve) Ic.curve else if (vol) Ic.volume else Ic.dim, null, tint = k.fg, modifier = Modifier.size(20.dp))
                 Text(if (curve) "Curve" else if (vol) "Volume" else "Dim surroundings", Modifier.padding(start = 8.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
-                Slider(value = v, onValueChange = { popTouch++; if (vol) applySettings(settings.copy(volume = it)) else applySettings(if (curve) settings.copy(curve = if (it < 0.03f) 0f else it) else settings.copy(roomDim = it), true) },
+                Slider(value = v, onValueChange = { popTouch++; if (vol) writeVolume(it) else applySettings(if (curve) settings.copy(curve = if (it < 0.03f) 0f else it) else settings.copy(roomDim = it), true) },
                     onValueChangeFinished = { xr.placeControls(controlsShown, drawerOpen) }, modifier = Modifier.weight(1f).height(34.dp).padding(horizontal = 12.dp))
                 Text(if (curve && v < 0.02f) "Flat" else if (vol && v < 0.01f) "Mute" else if (!curve && !vol && v < 0.02f) "Off" else "%d%%".format((v * 100).toInt()), Modifier.width(48.dp), color = k.fg, fontFamily = k.font, fontSize = 14.sp, maxLines = 1)
                 Text("✕", Modifier.clickable { showPop(0) }.padding(8.dp), color = k.fg, fontSize = 15.sp)
@@ -1220,7 +1223,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         if (domeMoved) Word("RESET VIEW", Color.White) { xr.resetDome(); domeMoved = false }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Word("VOL %d%%".format((settings.volume * 100).toInt()), if (pop == 3) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 3) 0 else 3) }
+                        Word("VOL %d%%".format((sysVol * 100).toInt()), if (pop == 3) Color.White else Color(0xFFAAB3C0)) { showPop(if (pop == 3) 0 else 3) }
                         Box {
                             Word("TRACK " + (t.audio.getOrNull(audioIdx)?.lang?.uppercase()?.ifBlank { "1" } ?: "1")) { audioMenu = true }
                             DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
@@ -1280,6 +1283,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(fileInfo, fontSize = 12.sp, color = dim)
                     layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
+                    if (resolvedLayout() == 9) {
+                        Text("Anaglyph glasses it was made for", fontSize = 13.sp, color = skin.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v), true) } } }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Pill("Colour", s.anaColor) { applySettings(s.copy(anaColor = true), true) }
+                            Pill("Black and white", !s.anaColor) { applySettings(s.copy(anaColor = false), true) }
+                        }
+                        Text("Colour is a best guess from the two tints. It fringes a little on things that sit far in front of or behind the screen.", fontSize = 12.sp, color = dim)
+                    }
                     if (xr.domeMode) {
                         Text("Pinch and drag turns the video. Two hands apart pulls it in around you, together shrinks it to a little planet.", fontSize = 12.sp, color = dim)
                         Row { Pill("Reset view") { xr.resetDome() } }
