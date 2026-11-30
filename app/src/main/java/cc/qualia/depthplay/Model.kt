@@ -75,7 +75,7 @@ data class Settings(
     val showMask: Int = 15,          // which kinds are listed: 1 discs, 2 VR, 4 3D files, 8 2D files
     val subDelay: Float = 0f,        // seconds, + shows subtitles later
     val domeFov: Float = 180f, val fisheye: Boolean = false,
-    val anaType: Int = 0, val anaColor: Boolean = true,
+    val anaType: Int = 0, val anaMode: Int = 0, val anaShift: Float = 0f,
     val fileRenderer: Int = 0,       // video files: 0 auto, 1 always the system's, 2 always the app's own
     val handToggle: Boolean = true,  // look at the left hand and pinch: follow on or off
     val hudSet: Boolean = false, val hudX: Float = 0f, val hudY: Float = 0f, val hudZ: Float = -1f, val hudDist: Float = 2f, val hudWidth: Float = 1.6f,
@@ -98,7 +98,7 @@ class Store(private val ctx: Context) {
                 o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepth", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
                 o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
-                o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false), o.optInt("anaType", 0), o.optBoolean("anaColor", true), o.optInt("fileRenderer", 0), o.optBoolean("handToggle", true),
+                o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false), o.optInt("anaType", 0), o.optInt("anaMode", 0), o.optDouble("anaShift", 0.0).toFloat(), o.optInt("fileRenderer", 0), o.optBoolean("handToggle", true),
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
         } catch (e: Exception) { Settings() }
@@ -110,7 +110,7 @@ class Store(private val ctx: Context) {
             .put("height", s.height.toDouble()).put("curveAmt", s.curve.toDouble()).put("subDepth", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
             .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
-            .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("anaType", s.anaType).put("anaColor", s.anaColor).put("fileRenderer", s.fileRenderer)
+            .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("anaType", s.anaType).put("anaMode", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
         p.edit().putString("settings", o.toString()).apply()
     }

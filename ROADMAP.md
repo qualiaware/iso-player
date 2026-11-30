@@ -59,6 +59,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - The app's own renderer for video files: correct eyes on curved screens and VR domes, swap eyes, anaglyph, brightness
 - Volume slider, reset view button for VR
+- Anaglyph in colour, matched per spot rather than guessed (0.11.2)
 - TrueHD silence fix, dialogue fix for 5.1 files
 
 ## Next

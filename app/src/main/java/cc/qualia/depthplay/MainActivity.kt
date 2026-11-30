@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.11.1"
+private const val VERSION = "0.11.2"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -438,7 +438,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val two = packed || l == 9
                 val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
                 g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
-                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaColor = settings.anaColor
+                g.twoEyes = two; g.swap = two && (settings.swapEyes != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = settings.anaMode; g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
                 mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
                 px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
                 g.redraw()
@@ -614,6 +614,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
         fetchCovers()
+    }
+
+    private fun pushAna() {
+        val g = gl ?: return
+        val s = settings
+        g.anaType = s.anaType; g.anaMode = s.anaMode; g.anaShift = s.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
+        g.redraw()
     }
 
     private fun note(text: String) { barNote = text; lifecycleScope.launch { delay(4500); if (barNote == text) barNote = null } }
@@ -1285,12 +1292,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; applyFileLayout() } } } }
                     if (resolvedLayout() == 9) {
                         Text("Anaglyph glasses it was made for", fontSize = 13.sp, color = skin.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v), true) } } }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v)); pushAna() } } }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Pill("Colour", s.anaColor) { applySettings(s.copy(anaColor = true), true) }
-                            Pill("Black and white", !s.anaColor) { applySettings(s.copy(anaColor = false), true) }
+                            listOf("Auto colour", "Manual colour", "Black and white").forEachIndexed { v, n -> Pill(n, s.anaMode == v) { applySettings(s.copy(anaMode = v)); pushAna() } }
                         }
-                        Text("Colour is a best guess from the two tints. It fringes a little on things that sit far in front of or behind the screen.", fontSize = 12.sp, color = dim)
+                        if (s.anaMode != 2) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Line up colour", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
+                                fun nudge(by: Float) { applySettings(s.copy(anaShift = (Math.round((s.anaShift + by) * 100) / 100f).coerceIn(-4f, 4f))); pushAna() }
+                                Pill("−") { nudge(-0.05f) }
+                                Text("%+.2f%%".format(s.anaShift), Modifier.width(64.dp), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                                Pill("+") { nudge(0.05f) }
+                                Text("↺", Modifier.clickable(enabled = s.anaShift != 0f) { applySettings(s.copy(anaShift = 0f)); pushAna() }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.anaShift != 0f) skin.fill else dim.copy(alpha = 0.3f))
+                            }
+                            Slider(value = s.anaShift, onValueChange = { applySettings(s.copy(anaShift = Math.round(it * 100) / 100f)); pushAna() }, valueRange = -4f..4f, modifier = Modifier.height(34.dp))
+                            Text(if (s.anaMode == 0) "Auto finds where each part of the picture sits in the other tint and takes its colour from there. If something far in front or far behind still has coloured edges, nudge Line up toward it."
+                                else "Slide until the main subject loses its red and blue edges. Only things at that depth come out clean.", fontSize = 12.sp, color = dim)
+                        }
                     }
                     if (xr.domeMode) {
                         Text("Pinch and drag turns the video. Two hands apart pulls it in around you, together shrinks it to a little planet.", fontSize = 12.sp, color = dim)
