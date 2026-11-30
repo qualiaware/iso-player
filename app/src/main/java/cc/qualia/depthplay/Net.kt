@@ -44,15 +44,23 @@ import javax.crypto.spec.GCMParameterSpec
  * see an ordinary, seekable file.
  */
 object Net {
-    data class Share(val id: String, val host: String, val share: String, val folder: String, val user: String, val pass: String, val domain: String) {
-        val label: String get() = "\\\\$host\\$share" + (if (folder.isNotBlank()) "\\" + folder.replace('/', '\\') else "")
-        val key: String get() = "smbshare:$id"
+    /** A computer (or NAS) and how to log in to it. Remembered, password encrypted, until it's removed. */
+    data class Server(val id: String, val host: String, val user: String, val pass: String, val domain: String, val name: String = "") {
+        val label: String get() = name.ifBlank { host }
     }
+    /** Something added to the library from a server: a whole folder (with or without its folder structure) or one file. */
+    data class Source(val id: String, val server: String, val share: String, val path: String, val file: Boolean, val keep: Boolean) {
+        val key: String get() = "net:$id"
+        fun label(servers: Map<String, Server>) = "\\\\" + (servers[server]?.label ?: "?") + "\\" + share + (if (path.isNotBlank()) "\\" + path.replace('/', '\\') else "")
+        val leaf: String get() = path.trim('/').substringAfterLast('/').ifBlank { share }
+    }
+    /** One entry when browsing: a share, a folder or a file. */
+    data class Entry(val name: String, val dir: Boolean, val size: Long)
 
     private const val TAG = "isoplayer"
     private const val KEY = "isoplayer-shares"
 
-    // ------------------------------------------------------------ saved shares (passwords kept encrypted by the system keystore)
+    // ------------------------------------------------------------ saved servers and sources (passwords kept encrypted by the system keystore)
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -77,69 +85,113 @@ object Net {
         }
     } catch (e: Exception) { "" }
 
-    fun shares(ctx: Context): List<Share> = try {
-        val a = JSONArray(ctx.getSharedPreferences("isoplayer", Context.MODE_PRIVATE).getString("shares", "[]"))
-        (0 until a.length()).map { a.getJSONObject(it) }.map {
-            Share(it.getString("id"), it.getString("host"), it.getString("share"), it.optString("folder"), it.optString("user"), open(it.optString("pass")), it.optString("domain"))
-        }
-    } catch (e: Exception) { emptyList() }
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("isoplayer", Context.MODE_PRIVATE)
+    fun newId() = java.util.UUID.randomUUID().toString().take(8)
 
-    fun saveShares(ctx: Context, l: List<Share>) {
-        val a = JSONArray()
-        l.forEach { a.put(JSONObject().put("id", it.id).put("host", it.host).put("share", it.share).put("folder", it.folder).put("user", it.user).put("pass", seal(it.pass)).put("domain", it.domain)) }
-        ctx.getSharedPreferences("isoplayer", Context.MODE_PRIVATE).edit().putString("shares", a.toString()).apply()
-        synchronized(this) { known = l.associateBy { it.id } }
+    @Volatile var servers: Map<String, Server> = emptyMap(); private set
+    @Volatile var sources: List<Source> = emptyList(); private set
+    // shares saved by 0.12.0 had their own id in the address (smb://<id>/<path>); this keeps those addresses working
+    @Volatile private var legacy: Map<String, Pair<String, String>> = emptyMap()
+
+    fun load(ctx: Context) {
+        val p = prefs(ctx)
+        try {
+            val a = JSONArray(p.getString("netServers", "[]"))
+            servers = (0 until a.length()).map { a.getJSONObject(it) }.map {
+                Server(it.getString("id"), it.getString("host"), it.optString("user"), open(it.optString("pass")), it.optString("domain"), it.optString("name"))
+            }.associateBy { it.id }
+            val b = JSONArray(p.getString("netSources", "[]"))
+            sources = (0 until b.length()).map { b.getJSONObject(it) }.map {
+                Source(it.getString("id"), it.getString("server"), it.getString("share"), it.optString("path"), it.optBoolean("file"), it.optBoolean("keep"))
+            }
+            val l = JSONObject(p.getString("netLegacy", "{}"))
+            legacy = l.keys().asSequence().associateWith { k -> l.getJSONArray(k).let { it.getString(0) to it.getString(1) } }
+        } catch (e: Exception) { Log.i(TAG, "net load: $e") }
+        // move shares from 0.12.0 over: one server per computer and login, one folder source per share
+        val old = try { JSONArray(p.getString("shares", "[]")) } catch (e: Exception) { JSONArray() }
+        if (old.length() > 0) {
+            val sv = servers.toMutableMap(); val src = sources.toMutableList(); val leg = legacy.toMutableMap()
+            for (k in 0 until old.length()) {
+                val o = old.getJSONObject(k)
+                val host = o.getString("host"); val user = o.optString("user")
+                val server = sv.values.firstOrNull { it.host == host && it.user == user }
+                    ?: Server(newId(), host, user, open(o.optString("pass")), o.optString("domain")).also { sv[it.id] = it }
+                val id = o.getString("id")
+                src.add(Source(id, server.id, o.getString("share"), o.optString("folder"), false, false))
+                leg[id] = server.id to o.getString("share")
+            }
+            servers = sv; sources = src; legacy = leg
+            save(ctx)
+            p.edit().remove("shares").apply()
+        }
     }
 
-    @Volatile private var known: Map<String, Share> = emptyMap()
-    fun load(ctx: Context) { known = shares(ctx).associateBy { it.id } }
+    @Synchronized
+    fun save(ctx: Context) {
+        val a = JSONArray(); servers.values.forEach { a.put(JSONObject().put("id", it.id).put("host", it.host).put("user", it.user).put("pass", seal(it.pass)).put("domain", it.domain).put("name", it.name)) }
+        val b = JSONArray(); sources.forEach { b.put(JSONObject().put("id", it.id).put("server", it.server).put("share", it.share).put("path", it.path).put("file", it.file).put("keep", it.keep)) }
+        val l = JSONObject(); legacy.forEach { (k, v) -> l.put(k, JSONArray().put(v.first).put(v.second)) }
+        prefs(ctx).edit().putString("netServers", a.toString()).putString("netSources", b.toString()).putString("netLegacy", l.toString()).apply()
+    }
+
+    fun putServer(ctx: Context, s: Server) { servers = servers + (s.id to s); save(ctx) }
+    fun removeServer(ctx: Context, id: String) { servers = servers - id; sources = sources.filter { it.server != id }; dropLive(id); save(ctx) }
+    fun putSource(ctx: Context, s: Source) { sources = sources.filter { it.id != s.id } + s; save(ctx) }
+    fun removeSource(ctx: Context, id: String) { sources = sources.filter { it.id != id }; save(ctx) }
 
     fun isNet(uri: Uri) = uri.scheme == "smb"
     fun isNet(uri: String) = uri.startsWith("smb://")
-    fun uriFor(s: Share, path: String): String = "smb://${s.id}/" + Uri.encode(path, "/")
-    private fun split(uri: Uri): Pair<Share, String> {
-        val s = known[uri.host ?: ""] ?: throw IOException("That network share isn't set up any more.")
-        return s to (uri.path ?: "").trimStart('/').replace('/', '\\')
+    /** smb://<server id>/<share>/<path inside the share> */
+    fun uriFor(server: String, share: String, path: String): String = "smb://$server/" + Uri.encode(share) + "/" + Uri.encode(path.trim('/'), "/")
+    private fun split(uri: Uri): Triple<Server, String, String> {
+        val id = uri.host ?: ""
+        val segs = uri.pathSegments
+        legacy[id]?.let { (sv, share) -> return Triple(servers[sv] ?: gone(), share, segs.joinToString("\\")) }
+        val s = servers[id] ?: gone()
+        return Triple(s, segs.firstOrNull() ?: "", segs.drop(1).joinToString("\\"))
     }
-    fun nameOf(uri: Uri): String = (uri.path ?: "").substringAfterLast('/').ifBlank { "Network file" }
+    private fun gone(): Nothing = throw IOException("That computer isn't set up in the app any more.")
+    fun nameOf(uri: Uri): String = uri.lastPathSegment?.ifBlank { null } ?: "Network file"
 
-    // ------------------------------------------------------------ connections, one per share, reopened when they drop
+    // ------------------------------------------------------------ connections: one session per server, one tree per share
 
     private val client by lazy {
         SMBClient(SmbConfig.builder().withSecurityProvider(BCSecurityProvider()).withTimeout(20, TimeUnit.SECONDS)
             .withSoTimeout(30, TimeUnit.SECONDS).withReadBufferSize(4 shl 20).withDfsEnabled(false).build())
     }
-    private class Live(val conn: Connection, val session: Session, val disk: DiskShare)
+    private class Live(val conn: Connection, val session: Session, val disks: HashMap<String, DiskShare> = HashMap())
     private val live = HashMap<String, Live>()
 
+    @Synchronized private fun dropLive(id: String) { live.remove(id)?.let { try { it.conn.close(true) } catch (e: Exception) { } } }
+
     @Synchronized
-    private fun disk(s: Share, fresh: Boolean = false): DiskShare {
-        live[s.id]?.let { l -> if (!fresh && l.conn.isConnected) return l.disk; try { l.conn.close(true) } catch (e: Exception) { } }
+    private fun session(s: Server, fresh: Boolean): Live {
+        live[s.id]?.let { l -> if (!fresh && l.conn.isConnected) return l; try { l.conn.close(true) } catch (e: Exception) { } }
         live.remove(s.id)
         // "pc:4450" for a server on another port
         val port = s.host.substringAfterLast(':', "").toIntOrNull()
         val conn = if (port != null) client.connect(s.host.substringBeforeLast(':'), port) else client.connect(s.host)
         val auth = if (s.user.isBlank()) AuthenticationContext.guest() else AuthenticationContext(s.user, s.pass.toCharArray(), s.domain.ifBlank { null })
-        val session = conn.authenticate(auth)
-        val d = session.connectShare(s.share) as? DiskShare ?: throw IOException("${s.share} isn't a shared folder.")
-        live[s.id] = Live(conn, session, d)
+        return Live(conn, conn.authenticate(auth)).also { live[s.id] = it }
+    }
+
+    @Synchronized
+    private fun disk(s: Server, share: String, fresh: Boolean): DiskShare {
+        val l = session(s, fresh)
+        l.disks[share.lowercase()]?.let { if (!fresh && it.isConnected) return it }
+        val d = l.session.connectShare(share) as? DiskShare ?: throw IOException("$share isn't a shared folder.")
+        l.disks[share.lowercase()] = d
         return d
     }
 
-    private fun <T> withDisk(s: Share, f: (DiskShare) -> T): T = try { f(disk(s)) } catch (e: Exception) { f(disk(s, true)) }
-
-    /** Connects and looks at the folder, for the "test" step when a share is added. Returns null when it works, or what went wrong. */
-    fun test(s: Share): String? = try {
-        known = known + (s.id to s)
-        withDisk(s) { d -> d.list(s.folder.replace('/', '\\')) }; null
-    } catch (e: Exception) { Log.i(TAG, "smb test: $e"); plain(e) }
+    private fun <T> withDisk(s: Server, share: String, f: (DiskShare) -> T): T = try { f(disk(s, share, false)) } catch (e: Exception) { f(disk(s, share, true)) }
 
     fun plain(e: Throwable): String {
         val m = (e.message ?: e.toString())
         return when {
             m.contains("STATUS_LOGON_FAILURE") -> "The user name or password wasn't accepted."
             m.contains("STATUS_BAD_NETWORK_NAME") -> "There's no shared folder by that name on that computer."
-            m.contains("STATUS_OBJECT_NAME_NOT_FOUND") || m.contains("STATUS_OBJECT_PATH_NOT_FOUND") -> "That folder isn't in the share."
+            m.contains("STATUS_OBJECT_NAME_NOT_FOUND") || m.contains("STATUS_OBJECT_PATH_NOT_FOUND") -> "That folder isn't there."
             m.contains("STATUS_ACCESS_DENIED") -> "That account isn't allowed in."
             e is java.net.UnknownHostException -> "Couldn't find that computer. Try its IP address instead of its name."
             e is java.net.ConnectException || e is java.net.SocketTimeoutException || m.contains("timed out", true) -> "Couldn't reach that computer. Is it on, and is file sharing turned on?"
@@ -147,35 +199,55 @@ object Net {
         }
     }
 
-    /** Every disc image and video file in the share's folder and a few levels below it. */
-    fun scan(s: Share, isMedia: (String) -> Boolean, limit: Int = 500): List<Pair<String, String>> {
-        val out = ArrayList<Pair<String, String>>()
-        fun walk(dir: String, depth: Int) {
-            val list = try { withDisk(s) { it.list(dir) } } catch (e: Exception) { Log.i(TAG, "smb list $dir: $e"); return }
-            for (f in list) {
+    /** Logs in and lists the computer's shared folders. Hidden ones (ending in $) and printers are left out. */
+    fun shares(s: Server): List<String> {
+        fun go(fresh: Boolean): List<String> {
+            val l = session(s, fresh)
+            return ShareList.list(l.session, s.host.substringBeforeLast(':').ifBlank { s.host })
+                .filter { (name, type) -> !name.endsWith("$") && (type and 0xff) == 0 }.map { it.first }.sortedBy { it.lowercase() }
+        }
+        return try { go(false) } catch (e: Exception) { go(true) }
+    }
+
+    /** What's in one folder of a share, folders first. */
+    fun list(s: Server, share: String, path: String): List<Entry> = withDisk(s, share) { d ->
+        d.list(path.replace('/', '\\').trim('\\')).filter { val n = it.fileName; n != "." && n != ".." && !n.startsWith(".") && !n.startsWith("$") }
+            .map { Entry(it.fileName, it.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L, it.endOfFile) }
+            .sortedWith(compareBy<Entry>({ !it.dir }, { it.name.lowercase() }))
+    }
+
+    /**
+     * Every disc image and video file in a source, as (address, name, folder path). The folder path starts with the
+     * source folder's own name and is only filled in when the source keeps its folder structure.
+     */
+    fun scan(src: Source, isMedia: (String) -> Boolean, limit: Int = 800): List<Triple<String, String, String>> {
+        val s = servers[src.server] ?: return emptyList()
+        if (src.file) return listOf(Triple(uriFor(s.id, src.share, src.path), src.leaf, ""))
+        val out = ArrayList<Triple<String, String, String>>()
+        fun walk(dir: String, rel: String, depth: Int) {
+            val l = try { list(s, src.share, dir) } catch (e: Exception) { Log.i(TAG, "smb list $dir: $e"); return }
+            for (f in l) {
                 if (out.size >= limit) return
-                val n = f.fileName
-                if (n == "." || n == ".." || n.startsWith(".") || n.startsWith("$")) continue
-                val path = if (dir.isEmpty()) n else "$dir\\$n"
-                if (f.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L) { if (depth < 4) walk(path, depth + 1) }
-                else if (isMedia(n)) out.add(uriFor(s, path.replace('\\', '/')) to n)
+                val path = if (dir.isEmpty()) f.name else "$dir/${f.name}"
+                if (f.dir) { if (depth < 6) walk(path, "$rel/${f.name}", depth + 1) }
+                else if (isMedia(f.name)) out.add(Triple(uriFor(s.id, src.share, path), f.name, if (src.keep) rel else ""))
             }
         }
-        walk(s.folder.replace('/', '\\').trim('\\'), 0)
+        walk(src.path.trim('/'), src.leaf, 0)
         return out
     }
 
     // ------------------------------------------------------------ reading: big blocks, a few of them cached
 
     /** One open file on a share. Reads come out of 1 MB blocks; the last 24 blocks stay around for the two streams of a 3D disc. */
-    class Remote(private val share: Share, private val path: String) {
+    class Remote(private val server: Server, private val share: String, private val path: String) {
         private var file = openFile()
         val size: Long = file.fileInformation.standardInformation.endOfFile
         private val cache = object : LinkedHashMap<Long, ByteArray>(32, 0.75f, true) {
             override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, ByteArray>?) = size > 24
         }
 
-        private fun openFile() = withDisk(share) { d ->
+        private fun openFile() = withDisk(server, share) { d ->
             d.openFile(path, setOf(AccessMask.GENERIC_READ), null, setOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, null)
         }
 
@@ -188,7 +260,7 @@ object Net {
             while (got < want) {
                 val n = try { file.read(b, start + got, got, want - got) } catch (e: Exception) {
                     if (retried) throw IOException(e); retried = true
-                    try { file = withDisk(share) { d -> d.openFile(path, setOf(AccessMask.GENERIC_READ), null, setOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, null) } } catch (e2: Exception) { throw IOException(e2) }
+                    try { file = withDisk(server, share) { d -> d.openFile(path, setOf(AccessMask.GENERIC_READ), null, setOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, null) } } catch (e2: Exception) { throw IOException(e2) }
                     continue
                 }
                 if (n <= 0) break
@@ -219,7 +291,7 @@ object Net {
 
     private const val BLOCK = 1 shl 20
 
-    fun remote(uri: Uri): Remote { val (s, p) = split(uri); return Remote(s, p) }
+    fun remote(uri: Uri): Remote { val (s, sh, p) = split(uri); return Remote(s, sh, p) }
 
     private val fdThread by lazy { HandlerThread("smb-fd").apply { start() } }
 
@@ -235,7 +307,7 @@ object Net {
     }
 
     /** For the video player. */
-    class Source : BaseDataSource(true) {
+    class Reader : BaseDataSource(true) {
         private var r: Remote? = null; private var uri: Uri? = null; private var pos = 0L; private var left = 0L
         override fun open(spec: DataSpec): Long {
             transferInitializing(spec)
@@ -259,5 +331,5 @@ object Net {
         override fun close() { if (uri != null) { uri = null; transferEnded() }; r?.close(); r = null }
     }
 
-    class Factory : DataSource.Factory { override fun createDataSource(): DataSource = Source() }
+    class Factory : DataSource.Factory { override fun createDataSource(): DataSource = Reader() }
 }

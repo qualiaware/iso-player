@@ -65,6 +65,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 ## Done in 0.12.0
 
 - Network shares (SMB): discs and video files straight off a computer or NAS, no copying
+- Network scanning, a share and folder browser, remembered computers, folders kept in the library (0.12.1)
 
 ## Next
 
@@ -80,7 +81,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 ## Later
 
-- **More network options.** FTP and WebDAV, and browsing for computers on the network instead of typing an address.
+- **More network options.** FTP and WebDAV.
 - **Plex.** Bigger job. Browsing is easy enough, but getting it to hand over the original 3D file untouched is the real work.
 - Surround sound output instead of a stereo mixdown.
 

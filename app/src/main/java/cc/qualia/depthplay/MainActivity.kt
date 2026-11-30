@@ -70,12 +70,12 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.12.0"
+private const val VERSION = "0.12.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
 
-private data class Item(val uri: String, val name: String, val recent: Store.Recent?)
+private data class Item(val uri: String, val name: String, val recent: Store.Recent?, val dir: String = "")
 
 class MainActivity : ComponentActivity(), ScreenEvents {
     private lateinit var store: Store
@@ -118,9 +118,25 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var shelf by mutableStateOf(setOf<String>())
     private var coverTick by mutableStateOf(0)
     private var thumbJob: Job? = null
-    private var shares by mutableStateOf(listOf<Net.Share>())
-    private var shareForm by mutableStateOf<Net.Share?>(null)    // the add/edit form, when open
     private var netBusy by mutableStateOf(false)
+    private var netServers by mutableStateOf(mapOf<String, Net.Server>())
+    private var netSources by mutableStateOf(listOf<Net.Source>())
+    private var scanDirs by mutableStateOf(mapOf<String, String>())   // file -> folder path, for sources that keep their folders
+    private var keepFolders by mutableStateOf(setOf<String>())        // local folders that keep their folder structure
+    private var libPath by mutableStateOf("")                         // which folder of the library is open
+    // the network browser
+    private var nvServer by mutableStateOf<Net.Server?>(null)
+    private var nvShares by mutableStateOf<List<String>?>(null)
+    private var nvShare by mutableStateOf<String?>(null)
+    private var nvPath by mutableStateOf("")
+    private var nvEntries by mutableStateOf<List<Net.Entry>?>(null)
+    private var nvErr by mutableStateOf<String?>(null)
+    private var nvLoading by mutableStateOf(false)
+    private var nvKeep by mutableStateOf(true)
+    private var nvNote by mutableStateOf<String?>(null)
+    private var nvFound by mutableStateOf(listOf<NetFind.Found>())
+    private var nvScanning by mutableStateOf(false)
+    private var loginFor by mutableStateOf<Net.Server?>(null)
     private var privFolders by mutableStateOf(setOf<String>())
     private var barNote by mutableStateOf<String?>(null)
     private var gl: FileGl? = null                    // the app's own renderer for video files, when it is in use
@@ -152,7 +168,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         settings = store.loadSettings()
         recents = store.recents()
         folders = store.folders()
-        Net.load(this); shares = Net.shares(this)
+        Net.load(this); netServers = Net.servers; netSources = Net.sources
+        keepFolders = store.set("keepFolders")
         hidden = store.set("hidden"); shelf = store.set("private"); privFolders = store.set("privFolders")
         rescan()
         xr = XrScreen(this, this)
@@ -275,35 +292,41 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** Looks through the chosen folders (and a few levels of subfolders) for .iso files. */
     private fun rescan() {
-        val list = folders; val priv = privFolders
+        val list = folders; val priv = privFolders; val keep = keepFolders
         val fromPriv = java.util.Collections.synchronizedSet(HashSet<String>())
+        val dirs = java.util.concurrent.ConcurrentHashMap<String, String>()
         lifecycleScope.launch {
             scanned = withContext(Dispatchers.IO) {
                 val out = ArrayList<Pair<String, String>>()
                 for (f in list) try {
                     val tree = Uri.parse(f)
-                    fun walk(docId: String, depth: Int) {
+                    fun walk(docId: String, depth: Int, rel: String) {
                         val kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
                         contentResolver.query(kids, arrayOf("document_id", "_display_name", "mime_type"), null, null, null)?.use { c ->
-                            while (c.moveToNext() && out.size < 500) {
+                            while (c.moveToNext() && out.size < 800) {
                                 val id = c.getString(0); val name = c.getString(1) ?: ""; val mime = c.getString(2)
-                                if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 3) walk(id, depth + 1) }
-                                else if (name.endsWith(".iso", true) || store.isVideo(name)) { val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(); out.add(u to name); if (f in priv) fromPriv.add(u) }
+                                if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 5) walk(id, depth + 1, "$rel/$name") }
+                                else if (name.endsWith(".iso", true) || store.isVideo(name)) {
+                                    val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
+                                    out.add(u to name); if (f in priv) fromPriv.add(u); if (f in keep) dirs[u] = rel
+                                }
                             }
                         }
                     }
-                    walk(android.provider.DocumentsContract.getTreeDocumentId(tree), 0)
+                    walk(android.provider.DocumentsContract.getTreeDocumentId(tree), 0, folderLabel(f))
                 } catch (e: Exception) { }
                 out
             }
-            // network shares are slower, so local files show first and the shares are added as they answer
-            val nets = shares
-            if (nets.isNotEmpty()) {
+            scanDirs = dirs.toMap()
+            // network sources are slower, so local files show first and the network ones are added as they answer
+            val srcs = Net.sources
+            if (srcs.isNotEmpty()) {
                 netBusy = true
                 val found = withContext(Dispatchers.IO) {
-                    nets.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } } }
+                    srcs.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } } }
                 }
-                scanned = (scanned + found).distinctBy { it.first }
+                scanned = (scanned + found.map { it.first to it.second }).distinctBy { it.first }
+                scanDirs = scanDirs + found.filter { it.third.isNotEmpty() }.associate { it.first to it.third }
                 netBusy = false
             }
             // what turns up in a folder added from the private shelf goes onto the shelf, once; moving a title back sticks
@@ -375,24 +398,63 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** A readable file descriptor for a local file or one on a network share. */
     private fun openFd(uri: Uri): android.os.ParcelFileDescriptor? = if (Net.isNet(uri)) Net.openFd(this, uri) else contentResolver.openFileDescriptor(uri, "r")
 
-    private fun saveShare(s: Net.Share) {
-        shares = shares.filter { it.id != s.id } + s
-        Net.saveShares(this, shares)
-        if (privateView) { privFolders = privFolders + s.key; store.putSet("privFolders", privFolders) }
+    private fun netChanged() { netServers = Net.servers; netSources = Net.sources }
+
+    private fun addSource(src: Net.Source) {
+        Net.putSource(this, src); netChanged()
+        if (privateView) { privFolders = privFolders + src.key; store.putSet("privFolders", privFolders) }
         rescan()
     }
 
-    private fun removeShare(s: Net.Share) {
-        shares = shares.filter { it.id != s.id }; Net.saveShares(this, shares)
-        if (s.key in privFolders) { privFolders = privFolders - s.key; store.putSet("privFolders", privFolders) }
+    private fun removeSource(src: Net.Source) {
+        Net.removeSource(this, src.id); netChanged()
+        if (src.key in privFolders) { privFolders = privFolders - src.key; store.putSet("privFolders", privFolders) }
         rescan()
+    }
+
+    private fun toggleKeep(f: String) { keepFolders = if (f in keepFolders) keepFolders - f else keepFolders + f; store.putSet("keepFolders", keepFolders); rescan() }
+
+    // ---- the network browser: computers, then their shared folders, then folders and files inside
+
+    private fun nvLoad(block: suspend () -> Unit) {
+        nvLoading = true; nvErr = null
+        lifecycleScope.launch { try { block() } catch (e: Exception) { nvErr = Net.plain(e) }; nvLoading = false }
+    }
+
+    private fun nvOpenServer(s: Net.Server) {
+        nvServer = s; nvShare = null; nvShares = null; nvEntries = null; nvPath = ""; nvNote = null
+        nvLoad { nvShares = withContext(Dispatchers.IO) { Net.shares(s) } }
+    }
+
+    private fun nvOpen(share: String, path: String) {
+        val s = nvServer ?: return
+        nvShare = share; nvPath = path; nvEntries = null; nvNote = null
+        nvLoad { nvEntries = withContext(Dispatchers.IO) { Net.list(s, share, path) } }
+    }
+
+    private fun nvUp() {
+        when {
+            nvShare != null && nvPath.isNotEmpty() -> nvOpen(nvShare!!, nvPath.substringBeforeLast('/', ""))
+            nvShare != null -> { nvShare = null; nvEntries = null; nvErr = null; if (nvShares == null) nvServer?.let { nvOpenServer(it) } }
+            nvServer != null -> { nvServer = null; nvShares = null; nvErr = null }
+            else -> page = "library"
+        }
+    }
+
+    private fun scanNetwork() {
+        if (nvScanning) return
+        nvScanning = true; nvFound = emptyList()
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { NetFind(this@MainActivity).scan({ f -> runOnUiThread { nvFound = nvFound.filter { it.host != f.host } + f } }) }
+            nvScanning = false
+        }
     }
 
     private fun folderLabel(f: String): String = Uri.decode(f).substringAfterLast(':').ifBlank { "Storage" }
 
     private fun items(): List<Item> {
         val byUri = recents.associateBy { it.uri }; val byName = recents.associateBy { it.name }
-        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n]) }.toMutableList()
+        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], scanDirs[u] ?: "") }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
         recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it)) }
         val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 }
@@ -794,8 +856,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Column {
                         TitleBar(k, "")
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
-                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (disc != null) DiscPage(disc!!) else Library() }
-                            shareForm?.let { ShareForm(it) }
+                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
+                            loginFor?.let { LoginForm(it) }
                         }
                     }
                 }
@@ -877,16 +939,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Library() {
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
         val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
-        val all = items()
+        val every = items()
+        // folders from sources that keep their structure: show the ones at this level, and only the files that live here
+        val here = libPath
+        val subs = every.filter { it.dir.isNotEmpty() && (here.isEmpty() || it.dir == here || it.dir.startsWith("$here/")) && it.dir != here }
+            .groupBy { (if (here.isEmpty()) it.dir else it.dir.removePrefix("$here/")).substringBefore('/') }
+            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+        val all = every.filter { it.dir == here }
         fun play(it: Item) = openUri(Uri.parse(it.uri), it.recent, true)
         fun details(it: Item) = openUri(Uri.parse(it.uri), it.recent, false)
         fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Header {
-                if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
+                if (libPath.isNotEmpty()) IconBtn(Ic.back, "Up a folder", below = true) { libPath = libPath.substringBeforeLast('/', ""); endSelect() }
+                else if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
                 IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
                 IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
-                IconBtn(Ic.network, "Add a network share", below = true) { shareForm = newShare() }
+                IconBtn(Ic.network, "Network", below = true) { page = "network" }
                 IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
                 Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
             }
@@ -894,6 +963,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (netBusy) { Spacer(Modifier.height(10.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Looking through network shares…", color = dim, fontSize = 13.sp) } }
             message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
             if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
+            if (libPath.isNotEmpty()) Text(libPath.replace("/", "  ›  "), Modifier.padding(top = 12.dp), fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(14.dp))
             if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("${selected.size} selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
@@ -915,7 +985,36 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             fun tap(it: Item) { if (selecting) selected = if (it.uri in selected) selected - it.uri else selected + it.uri else play(it) }
             fun hold(it: Item) { selecting = true; selected = selected + it.uri }
-            if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
+            @Composable
+            fun FolderTile(name: String, count: Int, mod: Modifier) {
+                Box(mod.aspectRatio(16f / 9f).background(skin.fill.copy(alpha = 0.10f), RoundedCornerShape(12.dp)).border(1.dp, skin.fill.copy(alpha = 0.3f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    Icon(Ic.folder, null, tint = skin.fill, modifier = Modifier.size(44.dp))
+                    Text("$count", Modifier.align(Alignment.BottomEnd).padding(8.dp), color = dim, fontSize = 12.sp)
+                }
+            }
+            val open = { name: String -> libPath = if (here.isEmpty()) name else "$here/$name"; endSelect() }
+            if (subs.isNotEmpty()) {
+                if (settings.gallery) subs.entries.chunked(4).forEach { row ->
+                    Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        row.forEach { (name, l) ->
+                            Column(Modifier.weight(1f).clickable { open(name) }) {
+                                FolderTile(name, l.size, Modifier.fillMaxWidth())
+                                Spacer(Modifier.height(6.dp)); Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                Text("Folder", color = dim, fontSize = 12.sp)
+                            }
+                        }
+                        repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                } else subs.forEach { (name, l) ->
+                    Row(Modifier.fillMaxWidth().clickable { open(name) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FolderTile(name, l.size, Modifier.width(112.dp))
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("Folder · ${l.size}", color = dim, fontSize = 13.sp) }
+                    }
+                }
+            }
+            if (all.isEmpty() && subs.isNotEmpty()) { }
+            else if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
                 else if (scanned.isEmpty() && recents.isEmpty()) "Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file."
                 else "Nothing to show with these boxes ticked.", color = dim)
             else if (settings.gallery) {
@@ -957,55 +1056,142 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
-    private fun newShare() = Net.Share(java.util.UUID.randomUUID().toString().take(8), "", "", "", "", "", "")
-
-    /** Add or edit a network share: where it is, which shared folder, and who to log in as. Saved only once it connects. */
+    /** Log in to a computer. Remembered (password encrypted) once it connects. */
     @Composable
-    private fun ShareForm(start: Net.Share) {
+    private fun LoginForm(start: Net.Server) {
         var host by remember(start) { mutableStateOf(start.host) }
-        var share by remember(start) { mutableStateOf(start.share) }
-        var folder by remember(start) { mutableStateOf(start.folder) }
-        var user by remember(start) { mutableStateOf(start.user) }
+        var user by remember(start) { mutableStateOf(if (start.domain.isNotBlank()) start.domain + "\\" + start.user else start.user) }
         var pass by remember(start) { mutableStateOf(start.pass) }
         var testing by remember(start) { mutableStateOf(false) }
         var err by remember(start) { mutableStateOf<String?>(null) }
-        fun parsed(): Net.Share {
-            // accept \\pc\share\folder or smb://pc/share/folder pasted into the computer field
-            val raw = host.trim().removePrefix("smb://").trimStart('\\', '/').replace('\\', '/')
-            val parts = raw.split('/').filter { it.isNotBlank() }
-            val h = parts.firstOrNull() ?: ""
-            val sh = share.trim().trim('/', '\\').ifBlank { parts.getOrNull(1) ?: "" }
-            val fo = folder.trim().trim('/', '\\').ifBlank { parts.drop(2).joinToString("/") }
-            val (dom, u) = user.trim().let { if ('\\' in it) it.substringBefore('\\') to it.substringAfter('\\') else "" to it }
-            return start.copy(host = h, share = sh, folder = fo, user = u, pass = pass, domain = dom)
-        }
-        AlertDialog(onDismissRequest = { if (!testing) shareForm = null },
-            title = { Text(if (shares.any { it.id == start.id }) "Edit network share" else "Add a network share") },
+        AlertDialog(onDismissRequest = { if (!testing) loginFor = null },
+            title = { Text(if (start.name.isNotBlank()) "Log in to ${start.name}" else if (netServers.containsKey(start.id)) "Edit computer" else "Add a computer") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(host, { host = it }, label = { Text("Computer (IP address or name)") }, placeholder = { Text("192.168.1.20") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(share, { share = it }, label = { Text("Shared folder") }, placeholder = { Text("Movies") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(folder, { folder = it }, label = { Text("Folder inside it (optional)") }, placeholder = { Text("3D/Blu-ray") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(host, { host = it }, label = { Text("Address (IP, name, or name:port)") }, placeholder = { Text("192.168.1.20") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(user, { user = it }, label = { Text("User name (empty for guest)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                    Text("On Windows the user name is your Microsoft account email or local user name. The password is kept encrypted on the headset.", color = dim, fontSize = 12.sp)
+                    Text("On Windows that's your Microsoft account email or local user name. The app remembers this computer and keeps the password encrypted on the headset.", color = dim, fontSize = 12.sp)
                     if (testing) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)); Text("Connecting…", fontSize = 13.sp) }
                     err?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp) }
                 }
             },
             confirmButton = {
                 TextButton(enabled = !testing, onClick = {
-                    val s = parsed()
-                    if (s.host.isBlank() || s.share.isBlank()) { err = "Fill in the computer and the shared folder."; return@TextButton }
+                    val h = host.trim().removePrefix("smb://").trim('\\', '/').substringBefore('/').substringBefore('\\')
+                    if (h.isBlank()) { err = "Fill in the address."; return@TextButton }
+                    val (dom, u) = user.trim().let { if ('\\' in it) it.substringBefore('\\') to it.substringAfter('\\') else "" to it }
+                    val s = start.copy(host = h, user = u, pass = pass, domain = dom)
                     testing = true; err = null
                     lifecycleScope.launch {
-                        val problem = withContext(Dispatchers.IO) { Net.test(s) }
+                        try {
+                            val l = withContext(Dispatchers.IO) { Net.shares(s) }
+                            Net.putServer(this@MainActivity, s); netChanged()
+                            loginFor = null; nvServer = s; nvShares = l; nvShare = null; nvEntries = null; nvErr = null
+                        } catch (e: Exception) {
+                            // some servers won't list their shares but still let you in; keep the login and let a share be typed
+                            val m = Net.plain(e)
+                            if ("wouldn't list" in m) { Net.putServer(this@MainActivity, s); netChanged(); loginFor = null; nvServer = s; nvShares = emptyList(); nvErr = m }
+                            else err = m
+                        }
                         testing = false
-                        if (problem == null) { saveShare(s); shareForm = null } else err = problem
                     }
                 }) { Text("Connect") }
             },
-            dismissButton = { TextButton(enabled = !testing, onClick = { shareForm = null }) { Text("Cancel") } })
+            dismissButton = { TextButton(enabled = !testing, onClick = { loginFor = null }) { Text("Cancel") } })
+    }
+
+    @Composable
+    private fun NetworkPage() {
+        val sv = nvServer; val share = nvShare
+        Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconBtn(Ic.back, if (sv == null) "Back" else "Up", below = true) { nvUp() }
+                Spacer(Modifier.width(14.dp))
+                Text(when { sv == null -> "Network"; share == null -> sv.label; else -> (listOf(sv.label, share) + nvPath.split('/').filter { it.isNotEmpty() }).joinToString("  ›  ") },
+                    Modifier.weight(1f), fontSize = 24.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (nvLoading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            }
+            Spacer(Modifier.height(14.dp))
+            nvErr?.let { Text(it, color = Color(0xFFFF8A80)); Spacer(Modifier.height(10.dp)) }
+            nvNote?.let { Text(it, color = skin.fill); Spacer(Modifier.height(10.dp)) }
+            @Composable
+            fun RowItem(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, sub: String?, onClick: () -> Unit, trailing: @Composable RowScope.() -> Unit = {}) {
+                Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(icon, null, tint = skin.fill, modifier = Modifier.size(26.dp)); Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis); sub?.let { Text(it, color = dim, fontSize = 13.sp, maxLines = 1) } }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), content = trailing)
+                }
+            }
+            when {
+                sv == null -> {
+                    Text("Your computers", fontSize = 16.sp)
+                    if (netServers.isEmpty()) Text("None yet. Scan the network, or add one by its address.", color = dim, fontSize = 13.sp)
+                    netServers.values.sortedBy { it.label.lowercase() }.forEach { s ->
+                        RowItem(Ic.network, s.label, (if (s.name.isNotBlank()) s.host + " · " else "") + (s.user.ifBlank { "guest" }), { nvOpenServer(s) }) {
+                            TextButton(onClick = { loginFor = s }) { Text("Edit") }
+                            TextButton(onClick = { Net.removeServer(this@MainActivity, s.id); netChanged(); rescan() }) { Text("Forget") }
+                        }
+                    }
+                    Row(Modifier.padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill(if (nvScanning) "Scanning…" else "Scan the network") { scanNetwork() }
+                        Pill("Add by address") { loginFor = Net.Server(Net.newId(), "", "", "", "") }
+                    }
+                    val known = netServers.values.map { it.host.substringBefore(':') }.toSet()
+                    val fresh = nvFound.filter { it.host !in known }
+                    if (fresh.isNotEmpty() || nvScanning) Text("Found on the network", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
+                    fresh.sortedBy { it.name.lowercase() }.forEach { f ->
+                        RowItem(Ic.network, f.name, f.host.takeIf { it != f.name }, { loginFor = Net.Server(Net.newId(), f.host, "", "", "", f.name.takeIf { it != f.host } ?: "") })
+                    }
+                    if (!nvScanning && nvFound.isNotEmpty() && fresh.isEmpty()) Text("Nothing new found.", color = dim, fontSize = 13.sp)
+                    Text("Scanning looks for Macs and NAS boxes that announce themselves, and anything on your network that answers on the file sharing port. If a computer doesn't show up, add it by address. To reach home from somewhere else, put Tailscale on the computer and the headset and use the computer's Tailscale address.", color = dim, fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp))
+                }
+                share == null -> {
+                    Text("Shared folders", fontSize = 16.sp)
+                    nvShares?.forEach { name -> RowItem(Ic.folder, name, null, { nvOpen(name, "") }) }
+                    if (nvShares?.isEmpty() == true) {
+                        Text("No shared folders came back. If you know the name of one, type it:", color = dim, fontSize = 13.sp)
+                        var typed by remember { mutableStateOf("") }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(typed, { typed = it }, label = { Text("Shared folder") }, singleLine = true, modifier = Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp)); Pill("Open") { if (typed.isNotBlank()) nvOpen(typed.trim('/', '\\'), "") }
+                        }
+                    }
+                }
+                else -> {
+                    val here = Net.Source("", sv.id, share, nvPath, false, false)
+                    val added = netSources.firstOrNull { !it.file && it.server == sv.id && it.share.equals(share, true) && it.path.trim('/') == nvPath.trim('/') }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (added != null) {
+                            Text("This folder is in your library.", color = skin.fill)
+                            Pill("Keep folders", added.keep) { Net.putSource(this@MainActivity, added.copy(keep = !added.keep)); netChanged(); rescan() }
+                            Pill("Take it out") { removeSource(added) }
+                        } else {
+                            Pill("Add this folder") { addSource(here.copy(id = Net.newId(), keep = nvKeep)); nvNote = "Added. Its movies will show up in the library." }
+                            Text("as", color = dim)
+                            Pill("Folders kept", nvKeep) { nvKeep = true }
+                            Pill("Just the movies", !nvKeep) { nvKeep = false }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val l = nvEntries
+                    if (l != null && l.isEmpty()) Text("Empty folder.", color = dim)
+                    l?.filter { it.dir }?.forEach { e -> RowItem(Ic.folder, e.name, null, { nvOpen(share, if (nvPath.isEmpty()) e.name else "$nvPath/${e.name}") }) }
+                    val media = l?.filter { !it.dir && (it.name.endsWith(".iso", true) || store.isVideo(it.name)) } ?: emptyList()
+                    media.forEach { e ->
+                        val path = if (nvPath.isEmpty()) e.name else "$nvPath/${e.name}"
+                        val uri = Net.uriFor(sv.id, share, path)
+                        val inLib = netSources.any { it.file && it.server == sv.id && it.share.equals(share, true) && it.path == path }
+                        RowItem(Ic.play, e.name, "%.1f GB".format(e.size / 1e9), { page = "library"; openUri(Uri.parse(uri), recents.firstOrNull { it.uri == uri }, true) }) {
+                            if (inLib) Text("In library", color = dim, fontSize = 13.sp)
+                            else Pill("Add") { addSource(Net.Source(Net.newId(), sv.id, share, path, true, false)); nvNote = "Added ${e.name} to the library." }
+                        }
+                    }
+                    val others = (l?.count { !it.dir } ?: 0) - media.size
+                    if (others > 0) Text("$others other file" + (if (others == 1) "" else "s") + " hidden.", color = dim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+        }
     }
 
     // ---- one disc
@@ -1090,6 +1276,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             folders.filter { (it in privFolders) == privateView }.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Pill("Keep folders", f in keepFolders) { toggleKeep(f) }
                     TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
                 }
             }
@@ -1097,16 +1284,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Add folder") { folderPicker.launch(null) }
                 Pill("Rescan") { rescan() }
             }
-            Text("Network shares", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
-            Text("Shared folders on a computer or NAS on your network (SMB, the file sharing built into Windows and macOS).", color = dim, fontSize = 13.sp)
-            shares.filter { (it.key in privFolders) == privateView }.forEach { s ->
+            Text("Network", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("Folders and files added from computers on your network. \"Keep folders\" shows them in the library with their folders, instead of all in one list.", color = dim, fontSize = 13.sp)
+            netSources.filter { (it.key in privFolders) == privateView }.forEach { src ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(s.label + (if (s.user.isNotBlank()) "  ·  " + s.user else ""), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextButton(onClick = { shareForm = s }) { Text("Edit") }
-                    TextButton(onClick = { removeShare(s) }) { Text("Remove") }
+                    Text(src.label(netServers), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!src.file) Pill("Keep folders", src.keep) { Net.putSource(this@MainActivity, src.copy(keep = !src.keep)); netChanged(); rescan() }
+                    TextButton(onClick = { removeSource(src) }) { Text("Remove") }
                 }
             }
-            Row(Modifier.padding(vertical = 6.dp)) { Pill("Add a network share") { shareForm = newShare() } }
+            if (netServers.isNotEmpty()) Text("Computers: " + netServers.values.joinToString(", ") { it.label } + ". Manage them on the network page.", color = dim, fontSize = 13.sp)
+            Row(Modifier.padding(vertical = 6.dp)) { Pill("Open the network page") { page = "network" } }
             if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("${hidden.size} removed from the library", Modifier.weight(1f))
                 Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
