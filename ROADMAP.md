@@ -45,13 +45,13 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - 3D VR180 for video files
 - HUD follow mode with smooth catch-up
 
-## Done in 0.10.0
+## Done in 0.10
 
 - Dolby and DTS sound for video files on devices that can't decode them
 - Curve and "dim surroundings" as small sliders that pop up over the seek bar
 - Library sorting, filters by kind, thumbnails for everything, select and remove
 - Wider VR lenses and fisheye, and the dome takes taps and the lock now
-- Follow remembers its spot. Recenter sticks to your view until you tap.
+- Follow remembers its spot. Recenter carries the screen with your view until you pinch.
 - Subtitle delay
 
 ## Next

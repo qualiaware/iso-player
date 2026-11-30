@@ -59,6 +59,21 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private var root: Entity? = null
     private var facets: List<SurfaceEntity> = emptyList()
     private var builtKind = -1                      // 0 flat, 1 strips, 2 mesh
+    private var catcher: SurfaceEntity? = null       // while the screen is being carried around: a huge unseen sheet, so a pinch anywhere lands on something
+    /** Set while the screen is being carried: the next pinch anywhere calls this and does nothing else. */
+    var onDrop: (() -> Unit)? = null
+    fun setCatcher(on: Boolean) {
+        val s = session ?: return
+        if (!on) { try { catcher?.dispose() } catch (t: Throwable) { }; catcher = null; return }
+        if (catcher != null || root == null) return
+        try {
+            catcher = SurfaceEntity.create(s, Pose(Vector3(0f, 0f, -0.4f), Quaternion.Identity), SurfaceEntity.Shape.Quad(FloatSize2d(60f, 60f)), SurfaceEntity.StereoMode.MONO).also {
+                it.parent = root
+                it.setAlpha(0f)
+                it.addComponent(InteractableComponent.create(s, activity.mainExecutor) { ev -> onInput(ev) })
+            }
+        } catch (t: Throwable) { note("catcher: $t") }
+    }
     private var proxy: SurfaceEntity? = null         // unseen flat sheet behind a curved picture that catches the pointer
     private var aspect = 16f / 9f                   // shape of the picture, width over height
     private var stereo: SurfaceEntity.StereoMode = SurfaceEntity.StereoMode.SIDE_BY_SIDE
@@ -399,6 +414,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             InputEvent.Action.HOVER_EXIT, InputEvent.Action.CANCEL -> events.onCursor(0f, 0f, false)
             else -> { }
         }
+        if (ev.action == InputEvent.Action.DOWN) onDrop?.let { it(); return }
         when (ev.action) {
             InputEvent.Action.DOWN -> {
                 ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
@@ -662,6 +678,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         facets.forEach { try { it.dispose() } catch (t: Throwable) { } }
         facets = emptyList()
         try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null
+        try { catcher?.dispose() } catch (t: Throwable) { }; catcher = null
         try { root?.dispose() } catch (t: Throwable) { }
         root = null; builtKind = -1
         ptrs.clear(); lastDir.clear()

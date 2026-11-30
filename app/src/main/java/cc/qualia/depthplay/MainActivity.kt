@@ -68,7 +68,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.10.0"
+private const val VERSION = "0.10.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -553,7 +553,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun stopPlayback() {
         if (playingTitle == null) return
-        gazing = false; gazeJob?.cancel(); gazeJob = null
+        gazing = false; gazeJob?.cancel(); gazeJob = null; xr.onDrop = null
         stopFollowing(false)
         pop = 0; xr.barExtra = 0
         saveResume()
@@ -583,15 +583,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.recenter(); applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen)
     }
 
-    /** Recenter, held on: the screen rides wherever the viewer looks until the button or the picture is tapped. */
+    /** Recenter, held on: the screen rides wherever the viewer looks, and the next pinch anywhere drops it there. */
     private fun toggleGaze() {
         if (playingTitle == null) return
         if (gazing) { stopGazing(); return }
         if (xr.domeMode) { doRecenter(); return }
         stopFollowing()
         gazing = true
+        xr.onDrop = { stopGazing() }
         gazeJob = lifecycleScope.launch {
             while (gazing) {
+                xr.setCatcher(true)
                 if (xr.gazeStep()) { xr.layout(settings); if (controlsShown) xr.placeControls(true, drawerOpen) }
                 delay(16)
             }
@@ -601,6 +603,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun stopGazing() {
         if (!gazing) return
         gazing = false; gazeJob?.cancel(); gazeJob = null
+        xr.onDrop = null; xr.setCatcher(false)
         if (playingTitle != null) { applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen) }
     }
 
@@ -948,7 +951,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Pinch and drag the picture: move the screen",
                     "Pinch with both hands and pull apart: resize (experimental)",
                     "When locked, pinch and hold on the picture until the ring fills to unlock",
-                    "Recenter: the screen follows your view until you tap it or the button again",
+                    "Recenter: the screen follows your view, pinch anywhere to drop it there",
                     "Follow (the eye): the screen keeps its spot in your view and remembers it for next time").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
@@ -982,6 +985,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
                 }
             }
+            // while the screen is being carried, a pinch on the bar drops it too, whatever button is underneath
+            if (gazing) Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { stopGazing() })
         }
     }
 
@@ -1023,7 +1028,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                IconBtn(Ic.center, "Recenter: follows your view until you tap again", role = if (gazing) ON else NORMAL) { toggleGaze() }
+                                IconBtn(Ic.center, "Recenter: carry the screen with your view, pinch anywhere to drop it", role = if (gazing) ON else NORMAL) { toggleGaze() }
                                 IconBtn(Ic.curve, "Curve", role = if (pop == 1 || settings.curve >= 0.02f) ON else NORMAL) { showPop(if (pop == 1) 0 else 1) }
                                 IconBtn(Ic.dim, "Dim surroundings", role = if (pop == 2 || settings.roomDim >= 0.02f) ON else NORMAL) { showPop(if (pop == 2) 0 else 2) }
                                 IconBtn(Ic.follow, "Follow: keeps its spot in your view", role = if (following) ON else NORMAL) { if (following) stopFollowing() else startFollowing() }
@@ -1215,7 +1220,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Depth", s.subDepth, Settings().subDepth, -1f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
                 Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
                 Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
-                Adjust("Delay", s.subDelay, 0f, -5f..5f, "%+.1f s".format(s.subDelay)) { s.copy(subDelay = (it * 10).toInt() / 10f) }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Delay", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
+                    fun nudge(by: Int) = applySettings(s.copy(subDelay = (Math.round(s.subDelay * 10) + by).coerceIn(-300, 300) / 10f))
+                    Pill("−0.5") { nudge(-5) }; Pill("−0.1") { nudge(-1) }
+                    Text("%+.1f s".format(s.subDelay), Modifier.width(58.dp), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    Pill("+0.1") { nudge(1) }; Pill("+0.5") { nudge(5) }
+                    Text("↺", Modifier.clickable(enabled = s.subDelay != 0f) { applySettings(s.copy(subDelay = 0f)) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.subDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
+                }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift, subDelay = 0f), true) }
