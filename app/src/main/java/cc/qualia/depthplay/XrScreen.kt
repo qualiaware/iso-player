@@ -389,8 +389,62 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             }
         }
         try { s.scene.spatialEnvironment.preferredPassthroughOpacity = (1f - st.roomDim).coerceIn(0.03f, 1f) } catch (t: Throwable) { }
+        placeSubs(st)
         return created
     }
+
+    // ------------------------------------------------------------ subtitles from files: a panel of their own, really in front of the screen
+
+    private var subPanel: PanelEntity? = null
+    private var subPanelW = 0f
+    private var subsOn = false
+
+    fun attachSubs(view: View) {
+        if (subPanel != null) return
+        val s = session ?: return
+        try {
+            val p = PanelEntity.create(s, view, IntSize2d(SUB_W, SUB_H), "subtitles")
+            p.parent = s.scene.activitySpace
+            p.setEnabled(false)
+            subPanelW = p.size.width
+            subPanel = p
+        } catch (t: Throwable) { note("subtitle panel: $t") }
+    }
+
+    /** Shown only while there's a line on screen, so it doesn't sit in the way of taps the rest of the time. */
+    fun showSubs(on: Boolean, st: Settings) {
+        if (on == subsOn) return
+        subsOn = on
+        if (on) placeSubs(st)
+        try { subPanel?.setEnabled(on && root != null) } catch (t: Throwable) { }
+    }
+
+    /**
+     * Puts the subtitles where the depth setting says. The setting is the same one discs use, the gap between the two
+     * eyes' pictures as a share of the screen width; negative is in front of the screen. The panel goes to the distance
+     * where that gap would put it, along the line from the eyes to the bottom of the picture, and shrinks by the same
+     * amount so it looks the same size.
+     */
+    fun placeSubs(st: Settings) {
+        val p = subPanel ?: return
+        if (!subsOn || root == null) return
+        try {
+            val w = st.width; val h = w / aspect
+            val target: Vector3; val scale: Float
+            if (dome) {
+                target = head + forward * 2.5f - upDir() * 0.55f; scale = 1.1f / subPanelW.coerceAtLeast(0.01f)
+            } else {
+                val bottom = centre(st) + upDir() * (-h / 2f + h * (0.13f + st.subShift / 100f))
+                val gap = st.subDepth / 100f * w; val ipd = 0.063f
+                val f = (if (gap < 0f) ipd / (ipd - gap) else ipd / (ipd - gap.coerceAtMost(0.05f))).coerceIn(0.25f, 1.5f)
+                target = head + (bottom - head) * f
+                scale = f * w * 0.9f * st.subScale / subPanelW.coerceAtLeast(0.01f)
+            }
+            p.setPose(Pose(target, facing()))
+            p.setScale(scale)
+        } catch (t: Throwable) { }
+    }
+
 
     fun surfaces(): Array<Surface> = facets.map { it.getSurface() }.toTypedArray()
 
@@ -776,5 +830,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         const val DRAWER_W = 620; const val DRAWER_H = 980
         const val DRAWER_ANGLE = 32f
         const val POP_H = 124
+        const val SUB_W = 1800
+        const val SUB_H = 420
     }
 }

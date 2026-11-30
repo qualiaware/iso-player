@@ -71,10 +71,11 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - **HDR tone mapping options** for HDR10 and HLG files, with a choice of curves, a brightness target and dithering so gradients don't band.
 
-- **More subtitles.** Load an .srt next to the file, then search online for one (OpenSubtitles style) from inside the player. This needs text subtitles for video files first, which is the item below.
+- **Online subtitle search** (OpenSubtitles style) from inside the player. Subtitle files and text tracks are in as of 0.12.3, so this is next.
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
-- Subtitles and the pointer for video files, now that they can go through the app's renderer.
+- The pointer for video files.
+- Picture subtitle files (.idx/.sub) and subtitle delay for tracks inside video files.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.

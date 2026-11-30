@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.12.2"
+private const val VERSION = "0.12.3"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -121,6 +121,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var netBusy by mutableStateOf(false)
     private var names by mutableStateOf(mapOf<String, String>())     // library names the person chose; files stay as they are
     private var renaming by mutableStateOf<Item?>(null)
+    // Subtitles shown in their own panel: from files next to the movie, ones added by hand, and text tracks inside video files.
+    private data class SubSrc(val label: String, val uri: String? = null, val track: Pair<TrackGroup, Int>? = null)
+    private var extSubs by mutableStateOf(listOf<SubSrc>())
+    private var extIdx by mutableStateOf(-1)
+    private var extCues = listOf<SubText.Cue>()
+    private var cueText by mutableStateOf("")
+    private var cueBitmap by mutableStateOf<android.graphics.Bitmap?>(null)
+    private var subJob: Job? = null
+    private var fileFps = 23.976
     private var fileSwap by mutableStateOf(false)                    // eye order for the video file that's playing, remembered per file
     private var netServers by mutableStateOf(mapOf<String, Net.Server>())
     private var netSources by mutableStateOf(listOf<Net.Source>())
@@ -194,6 +203,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             xr.attachDrawer(v)
         } catch (t: Throwable) { android.util.Log.i("isoplayer", "drawer view: $t") }
+        try {
+            val v = androidx.compose.ui.platform.ComposeView(this)
+            v.setViewTreeLifecycleOwner(this); v.setViewTreeSavedStateRegistryOwner(this); v.setViewTreeViewModelStoreOwner(this)
+            v.setContent { SubOverlay() }
+            xr.attachSubs(v)
+        } catch (t: Throwable) { android.util.Log.i("isoplayer", "subtitle view: $t") }
         window.setBackgroundDrawable(ColorDrawable(0))      // the player bar and its drawer are separate shapes on a clear window
         setContent {
             val k = skin
@@ -477,7 +492,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun pbPlay(on: Boolean) { val x = exo; if (x != null) { if (on) x.play() else x.pause() } else if (engine != 0L) Native.setPlaying(engine, on) }
     private fun pbSeek(ms: Long) { val x = exo; if (x != null) x.seekTo(ms) else if (engine != 0L) Native.seek(engine, ms) }
-    private fun pbSub(i: Int) { subIdx = i; if (engine != 0L) Native.setSubTrack(engine, i) }
+    private fun pbSub(i: Int) { subIdx = i; if (engine != 0L) Native.setSubTrack(engine, i); if (i >= 0 && extIdx >= 0) pickSub(-1) }
     private fun pbAudio(i: Int) {
         audioIdx = i
         val x = exo
@@ -593,8 +608,21 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                 }
                 fileAudio = au
+                val texts = ArrayList<SubSrc>()
+                for (g in tracks.groups) if (g.type == C.TRACK_TYPE_TEXT) for (i in 0 until g.length) {
+                    val f = g.getTrackFormat(i)
+                    texts.add(SubSrc(listOfNotNull(f.label, f.language?.uppercase()).joinToString(" ").ifBlank { "Track ${texts.size + 1}" } + " (in file)", null, g.mediaTrackGroup to i))
+                }
+                for (g in tracks.groups) if (g.type == C.TRACK_TYPE_VIDEO) for (i in 0 until g.length) g.getTrackFormat(i).frameRate.takeIf { it > 1f }?.let { fileFps = it.toDouble() }
+                val current = extSubs.getOrNull(extIdx)
+                extSubs = texts + extSubs.filter { it.track == null }
+                extIdx = if (current == null) -1 else extSubs.indexOfFirst { it == current || (it.uri != null && it.uri == current.uri) }
                 playingTitle = playingTitle?.copy(audio = names)
                 applyFileLayout()
+            }
+            override fun onCues(cues: androidx.media3.common.text.CueGroup) {
+                if (exo !== p || extSubs.getOrNull(extIdx)?.track == null) return
+                setCue(cues.cues.mapNotNull { it.text?.toString() }.joinToString("\n"), cues.cues.firstOrNull { it.bitmap != null }?.bitmap)
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (exo !== p) return
@@ -603,7 +631,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             override fun onPlayerError(e: PlaybackException) { if (exo === p) { stopPlayback(); message = "Couldn't play $name (${e.errorCodeName})." } }
         })
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        extSubs = emptyList(); fileFps = 23.976
         p.setMediaItem(MediaItem.fromUri(uri)); p.prepare()
+        loadExtSubs(uri, name)
         val start = if (settings.alwaysResume) r?.positionMs ?: 0 else 0
         if (start > 0) p.seekTo(start)
         playingTitle = Title(0, 0, 0, true, emptyList(), emptyList(), emptyList())
@@ -629,6 +660,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun pushRender() {
         val s = settings
+        xr.placeSubs(s)
         if (engine == 0L) return
         val swap = s.swapEyes != (s.curve >= 0.02f && xr.meshCurves)
         Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, swap, s.brightness, s.convergence / 100f,
@@ -684,6 +716,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             message = "Could not start that title."; return
         }
         playingTitle = t; positionMs = startMs; controlsShown = true; drawerOpen = false; locked = false; following = false
+        fileFps = 23.976; discUri?.let { loadExtSubs(it, fileName.ifBlank { discName }) }
         xr.enterFullSpace()
         lifecycleScope.launch {
             // The 3D screen can only be created once the system has moved the app into full space.
@@ -710,6 +743,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun stopPlayback() {
         if (playingTitle == null) return
         gazing = false; gazeJob?.cancel(); gazeJob = null; xr.onDrop = null
+        subJob?.cancel(); subJob = null; extIdx = -1; extSubs = emptyList(); extCues = emptyList(); setCue("")
         xr.setHands(false); xr.resetDome()
         stopFollowing(false)
         pop = 0; xr.barExtra = 0
@@ -1074,6 +1108,145 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    @Composable
+    private fun SubOverlay() {
+        // a pinch on the subtitles counts as a pinch on the picture
+        Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onTap() }, contentAlignment = Alignment.BottomCenter) {
+            val b = cueBitmap
+            if (b != null) androidx.compose.foundation.Image(b.asImageBitmap(), null, Modifier.fillMaxWidth(0.9f).padding(bottom = 10.dp), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
+            else if (cueText.isNotEmpty()) Box(contentAlignment = Alignment.Center) {
+                val style = androidx.compose.ui.text.TextStyle(fontSize = 46.sp, fontWeight = FontWeight.SemiBold, textAlign = androidx.compose.ui.text.style.TextAlign.Center, lineHeight = 54.sp)
+                Text(cueText, style = style.copy(color = Color.Black, drawStyle = androidx.compose.ui.graphics.drawscope.Stroke(width = 9f, join = androidx.compose.ui.graphics.StrokeJoin.Round)), modifier = Modifier.padding(horizontal = 30.dp, vertical = 10.dp))
+                Text(cueText, style = style.copy(color = Color.White), modifier = Modifier.padding(horizontal = 30.dp, vertical = 10.dp))
+            }
+        }
+    }
+
+    private fun setCue(text: String, bmp: android.graphics.Bitmap? = null) {
+        if (text == cueText && bmp == cueBitmap) return
+        cueText = text; cueBitmap = bmp
+        xr.showSubs(text.isNotEmpty() || bmp != null, settings)
+    }
+
+    /** Subtitle files in the same folder as the movie (named after it), or in a Subs folder next to it. */
+    private suspend fun findSubs(uri: Uri, name: String): List<SubSrc> = withContext(Dispatchers.IO) {
+        val base = name.substringBeforeLast('.')
+        fun mine(n: String) = SubText.isSub(n) && n.startsWith(base, true)
+        val out = ArrayList<SubSrc>()
+        try {
+            if (Net.isNet(uri)) {
+                val segs = uri.pathSegments; val server = Net.servers[uri.host ?: ""]
+                if (server != null && segs.size >= 2) {
+                    val share = segs[0]; val dir = segs.drop(1).dropLast(1).joinToString("/")
+                    val l = Net.list(server, share, dir)
+                    l.filter { !it.dir && mine(it.name) }.forEach { out.add(SubSrc(SubText.label(it.name, name), Net.uriFor(server.id, share, if (dir.isEmpty()) it.name else "$dir/${it.name}"))) }
+                    l.firstOrNull { it.dir && it.name.lowercase() in setOf("subs", "subtitles", "sub") }?.let { sd ->
+                        val sp = if (dir.isEmpty()) sd.name else "$dir/${sd.name}"
+                        Net.list(server, share, sp).filter { !it.dir && SubText.isSub(it.name) }.forEach { out.add(SubSrc(SubText.label(it.name, name), Net.uriFor(server.id, share, "$sp/${it.name}"))) }
+                    }
+                }
+            } else if (android.provider.DocumentsContract.isDocumentUri(this@MainActivity, uri) && runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri) }.isSuccess) {
+                // a file found by scanning a folder: its folder can be read through the same folder permission
+                val tree = android.provider.DocumentsContract.buildTreeDocumentUri(uri.authority, android.provider.DocumentsContract.getTreeDocumentId(uri))
+                val doc = android.provider.DocumentsContract.getDocumentId(uri)
+                val parent = doc.substringBeforeLast('/', "").ifEmpty { null }
+                if (parent != null) {
+                    fun children(id: String): List<Triple<String, String, String>> {
+                        val res = ArrayList<Triple<String, String, String>>()
+                        contentResolver.query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), arrayOf("document_id", "_display_name", "mime_type"), null, null, null)?.use { c ->
+                            while (c.moveToNext()) res.add(Triple(c.getString(0), c.getString(1) ?: "", c.getString(2) ?: ""))
+                        }
+                        return res
+                    }
+                    val kids = children(parent)
+                    kids.filter { mine(it.second) }.forEach { out.add(SubSrc(SubText.label(it.second, name), android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, it.first).toString())) }
+                    kids.firstOrNull { it.third == android.provider.DocumentsContract.Document.MIME_TYPE_DIR && it.second.lowercase() in setOf("subs", "subtitles", "sub") }?.let { sd ->
+                        children(sd.first).filter { SubText.isSub(it.second) }.forEach { out.add(SubSrc(SubText.label(it.second, name), android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, it.first).toString())) }
+                    }
+                }
+            }
+        } catch (e: Exception) { android.util.Log.i("isoplayer", "find subs: $e") }
+        // and anything added by hand for this movie before
+        store.map("extSubs")[uri.toString()]?.split('\n')?.filter { it.isNotBlank() }?.forEach { line ->
+            val (u, n) = line.split('\t').let { it[0] to (it.getOrNull(1) ?: "Subtitles") }
+            if (out.none { it.uri == u }) out.add(SubSrc(SubText.label(n, name), u))
+        }
+        out
+    }
+
+    /** Called once a movie starts: lists the subtitle files and turns on the first one if the movie had none of its own on. */
+    private fun loadExtSubs(uri: Uri, name: String) {
+        extSubs = extSubs.filter { it.track != null }; extIdx = -1; extCues = emptyList(); setCue("")
+        lifecycleScope.launch {
+            val found = findSubs(uri, name)
+            if (discUri != uri) return@launch
+            extSubs = extSubs.filter { it.track != null } + found
+        }
+    }
+
+    private fun addSubFile(sub: Uri) {
+        try { contentResolver.takePersistableUriPermission(sub, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+        val movie = discUri?.toString() ?: return
+        val n = displayName(sub)
+        val m = store.map("extSubs"); val old = m[movie] ?: ""
+        if (!old.contains(sub.toString())) store.putMap("extSubs", m + (movie to (old + sub.toString() + "\t" + n + "\n")))
+        val src = SubSrc(SubText.label(n, fileName.ifBlank { discName }), sub.toString())
+        extSubs = extSubs.filter { it.uri != sub.toString() } + src
+        pickSub(extSubs.indexOfFirst { it.uri == sub.toString() })
+    }
+
+    /** -1 turns the panel's subtitles off. Picking one of them turns the disc's own subtitles off, and the other way round. */
+    private fun pickSub(i: Int) {
+        extIdx = i; extCues = emptyList(); setCue("")
+        subJob?.cancel(); subJob = null
+        val x = exo
+        x?.let { p -> p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, extSubs.getOrNull(i)?.track == null).build() }
+        val src = extSubs.getOrNull(i) ?: return
+        if (subIdx >= 0) pbSub(-1)
+        if (src.track != null) {
+            x?.let { p -> p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setOverrideForType(TrackSelectionOverride(src.track.first, src.track.second)).build() }
+            return
+        }
+        val u = src.uri ?: return
+        subJob = lifecycleScope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                try {
+                    val uri = Uri.parse(u)
+                    val bytes = if (Net.isNet(uri)) Net.openFd(this@MainActivity, uri).use { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes() }
+                        else contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                    SubText.parse(bytes, Uri.parse(u).lastPathSegment?.substringAfterLast('/') ?: "subs.srt", fileFps)
+                } catch (e: Exception) { note(e.message ?: "Couldn't read that subtitle file."); null }
+            } ?: run { extIdx = -1; return@launch }
+            extCues = cues
+            // follows the movie's clock, with the subtitle delay applied
+            while (extIdx == i) {
+                val pos = (exo?.currentPosition ?: if (engine != 0L) Native.position(engine) else positionMs) - (settings.subDelay * 1000).toLong()
+                setCue(SubText.at(extCues, pos))
+                delay(60)
+            }
+        }
+    }
+
+    /** Depth, size, position and timing for subtitles; the same settings drive disc subtitles and the subtitle panel. */
+    @Composable
+    private fun SubsControls(s: Settings) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Spacer(Modifier.height(8.dp))
+            Text("Subtitles", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            Adjust("Depth", s.subDepth, Settings().subDepth, -3f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
+            Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
+            Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Delay", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
+                fun nudge(by: Int) = applySettings(s.copy(subDelay = (Math.round(s.subDelay * 10) + by).coerceIn(-300, 300) / 10f))
+                Pill("−0.5") { nudge(-5) }; Pill("−0.1") { nudge(-1) }
+                Text("%+.1f s".format(s.subDelay), Modifier.width(58.dp), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Pill("+0.1") { nudge(1) }; Pill("+0.5") { nudge(5) }
+                Text("↺", Modifier.clickable(enabled = s.subDelay != 0f) { applySettings(s.copy(subDelay = 0f)) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.subDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
+            }
+        }
+    }
+
     /** A name for the library only. The file keeps its own name. */
     @Composable
     private fun RenameForm(it: Item) {
@@ -1431,6 +1604,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Bar(t: Title, k: Skin) {
         var audioMenu by remember { mutableStateOf(false) }
         var subMenu by remember { mutableStateOf(false) }
+        val subPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) addSubFile(u) }
         val console = k === Skins[0]
         val frac = (positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
         @Composable fun Time(ms: Long) = Text(fmtTime(ms), fontSize = 14.sp * k.fontScale, color = if (k.well) k.fill else k.text, fontFamily = k.font)
@@ -1473,10 +1647,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                     }
                                 }
                                 Box {
-                                    IconBtn(Ic.subs, "Subtitles", role = if (subIdx >= 0) ON else NORMAL) { subMenu = true }
+                                    IconBtn(Ic.subs, "Subtitles", role = if (subIdx >= 0 || extIdx >= 0) ON else NORMAL) { subMenu = true }
                                     DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
-                                        DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1) })
+                                        DropdownMenuItem(text = { Text((if (subIdx < 0 && extIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1); pickSub(-1) })
                                         t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
+                                        extSubs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == extIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pickSub(i) }) }
+                                        DropdownMenuItem(text = { Text("Add a subtitle file…") }, onClick = { subMenu = false; subPicker.launch(arrayOf("*/*")) })
                                     }
                                 }
                                 IconBtn(Ic.screenGear, "More options", role = if (drawerOpen) ON else NORMAL) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
@@ -1533,6 +1709,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun TimelineBar(t: Title) {
         var audioMenu by remember { mutableStateOf(false) }
         var subMenu by remember { mutableStateOf(false) }
+        val subPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) addSubFile(u) }
         val mono = androidx.compose.ui.text.font.FontFamily.Monospace
         @Composable fun Word(text: String, color: Color = Color(0xFFAAB3C0), onClick: () -> Unit) {
             Text(text, Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 12.dp), color = color, fontFamily = mono, fontSize = 14.sp, letterSpacing = 1.sp, maxLines = 1)
@@ -1564,10 +1741,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             }
                         }
                         Box {
-                            Word(if (subIdx >= 0) "SUBS " + (t.subs.getOrNull(subIdx)?.lang?.uppercase() ?: "") else "SUBS OFF") { subMenu = true }
+                            Word(if (subIdx >= 0) "SUBS " + (t.subs.getOrNull(subIdx)?.lang?.uppercase() ?: "") else if (extIdx >= 0) "SUBS EXT" else "SUBS OFF") { subMenu = true }
                             DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
-                                DropdownMenuItem(text = { Text((if (subIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1) })
+                                DropdownMenuItem(text = { Text((if (subIdx < 0 && extIdx < 0) "● " else "") + "Off") }, onClick = { subMenu = false; pbSub(-1); pickSub(-1) })
                                 t.subs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == subIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pbSub(i) }) }
+                                extSubs.forEachIndexed { i, s -> DropdownMenuItem(text = { Text((if (i == extIdx) "● " else "") + s.label) }, onClick = { subMenu = false; pickSub(i) }) }
+                                DropdownMenuItem(text = { Text("Add a subtitle file…") }, onClick = { subMenu = false; subPicker.launch(arrayOf("*/*")) })
                             }
                         }
                         Word("MORE", if (drawerOpen) Color.White else Color(0xFFAAB3C0)) { drawerOpen = !drawerOpen; xr.placeControls(true, drawerOpen) }
@@ -1651,6 +1830,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes", fileSwap) { fileSwap = !fileSwap; saveFileOpts(); applyFileLayout() } }
                     if (fileApp) Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt()), true) { s.copy(brightness = it) }
                     Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
+                    if (extSubs.isNotEmpty()) SubsControls(s)
                 } else {
                 Text("Picture", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1662,19 +1842,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 Adjust("3D depth shift", s.convergence, Settings().convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
                 Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
-                Spacer(Modifier.height(8.dp))
-                Text("Subtitles", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Adjust("Depth", s.subDepth, Settings().subDepth, -3f..2f, "%+.1f%%".format(s.subDepth)) { s.copy(subDepth = it) }
-                Adjust("Size", s.subScale, Settings().subScale, 0.6f..1.6f, "%d%%".format((s.subScale * 100).toInt())) { s.copy(subScale = it) }
-                Adjust("Position", s.subShift, Settings().subShift, -10f..40f, "%+d%%".format(s.subShift.toInt())) { s.copy(subShift = it) }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Delay", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
-                    fun nudge(by: Int) = applySettings(s.copy(subDelay = (Math.round(s.subDelay * 10) + by).coerceIn(-300, 300) / 10f))
-                    Pill("−0.5") { nudge(-5) }; Pill("−0.1") { nudge(-1) }
-                    Text("%+.1f s".format(s.subDelay), Modifier.width(58.dp), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    Pill("+0.1") { nudge(1) }; Pill("+0.5") { nudge(5) }
-                    Text("↺", Modifier.clickable(enabled = s.subDelay != 0f) { applySettings(s.copy(subDelay = 0f)) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.subDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
-                }
+                SubsControls(s)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift, subDelay = 0f), true) }
