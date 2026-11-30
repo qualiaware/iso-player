@@ -40,13 +40,18 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Video files: MV-HEVC, side-by-side and over-under, with layout and shape overrides
 - Pause/play/skip flash, per-slider reset, hover states on buttons
 
+## Done in 0.9.0
+
+- 3D VR180 for video files
+- HUD follow mode with smooth catch-up
+
 ## Next
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
 - Subtitles, brightness and the pointer for video files, the way discs have them.
 - Anaglyph (red/cyan) as an input format.
-- **3D VR180.**
-- **HUD mode.** The screen smoothly follows your view and you can pinch it to wherever you want it in your field of view. Gestures only in that mode, with the same lock and pinch-and-hold unlock.
+- Eye order for side-by-side and over-under files on a curved screen.
+- Tap and gesture controls on the VR180 dome.
 - Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.

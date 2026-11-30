@@ -66,7 +66,31 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private var nHover = 0; private var nMove = 0; private var nDown = 0; private var lastUv = "-"
 
     /** How the incoming video is packed and what shape it is. Discs are always side by side at 16:9. */
-    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean) { stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc }
+    private var dome = false                        // VR180: the picture wraps a half sphere around the viewer
+    fun setFormat(mode: SurfaceEntity.StereoMode, aspectRatio: Float, isDisc: Boolean, isDome: Boolean = false) { stereo = mode; aspect = aspectRatio.coerceIn(0.5f, 4f); disc = isDisc; dome = isDome }
+    val domeMode: Boolean get() = dome
+    /** True when a curved screen is drawn as one mesh. The system hands that mesh the two eyes the other way round. */
+    val meshCurves: Boolean get() = meshOk
+
+    // ---- follow: the screen keeps its place in the viewer's field of view, catching up smoothly
+    private var hudDir = Vector3(0f, 0f, -1f)       // where the screen sits, in the head's own axes
+    private var chasing = false
+    fun beginFollow() { val p = headPose(); hudDir = if (p != null) (p.rotation.inverse * forward).toNormalized() else Vector3(0f, 0f, -1f); chasing = false }
+    /** One step of following. Returns true when the screen moved and needs laying out again. */
+    fun followStep(): Boolean {
+        val p = headPose() ?: return false
+        if (ptrs.values.any { it.dragging }) { hudDir = (p.rotation.inverse * forward).toNormalized(); head = p.translation; return false }   // being placed by hand
+        val want = (p.rotation * hudDir).toNormalized()
+        val off = angle(forward, want)
+        if (!chasing && off > 6f) chasing = true          // small head movements don't drag the screen around
+        if (chasing && off < 0.6f) chasing = false
+        val slide = p.translation - head
+        if (!chasing && slide.length < 0.02f) return false
+        head = head + slide * 0.25f
+        if (chasing) forward = (forward * 0.90f + want * 0.10f).toNormalized()
+        return true
+    }
+
     private var head = Vector3(0f, 0f, 0f)
     private var forward = Vector3(0f, 0f, -1f)
     private var haveAnchor = false
@@ -147,7 +171,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
 
     private var meshOk = true
-    private fun kindFor(st: Settings) = if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
+    private fun kindFor(st: Settings) = if (dome) 3 else if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
     // Curve is the angle the picture wraps through, up to about 100 degrees at full.
     private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
@@ -200,9 +224,9 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             if (kind == 2) {
                 try { shapes = listOf(curvedMesh(w, h, radiusFor(st), st.meshVariant)) } catch (t: Throwable) { note("mesh: $t"); meshOk = false; kind = 1 }
             }
-            val k = when (kind) { 0 -> 1; 2 -> 1; else -> FACETS }
+            val k = if (kind == 1) FACETS else 1
             facets = (0 until k).map { i ->
-                val shape = shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
+                val shape = if (kind == 3) SurfaceEntity.Shape.Hemisphere(DOME_RADIUS) else shapes?.get(i) ?: SurfaceEntity.Shape.Quad(FloatSize2d(w / k, h))
                 val e = SurfaceEntity.create(s, Pose.Identity, shape, stereo)
                 e.parent = root
                 if (disc) try { e.setSurfacePixelDimensions(IntSize2d(((1920 + k - 1) / k) * 2, 1080)) } catch (t: Throwable) { note("pixel dims: $t") }
@@ -215,8 +239,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         root?.setPose(Pose(centre(st), facing()))
         facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
+        if (builtKind == 3) root?.setPose(Pose(head, facing()))      // the dome is centred on the viewer
         if (builtKind != 2) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
         when (builtKind) {
+            3 -> { }
             0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
             2 -> {
                 try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st.meshVariant) } catch (t: Throwable) { note("mesh: $t") }
@@ -563,7 +589,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             sb.append("\nbar: %.2fx%.2f m · %dx%d px".format(panel.size.width, panel.size.height, panel.sizeInPixels.width, panel.sizeInPixels.height))
             val r = root
             if (r == null) sb.append("\nscreen: not created") else
-                sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh")[builtKind.coerceIn(0, 2)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
+                sb.append("\nscreen: ").append(arrayOf("flat", "strips", "mesh", "dome")[builtKind.coerceIn(0, 3)]).append(" · ").append(facets.size).append(" surface(s) · centre ").append(v(r.getPose(Space.ACTIVITY).translation))
         } catch (t: Throwable) { sb.append("\ndiag error: ").append(t.toString().take(100)) }
         sb.append("\ninput: hover $nHover · move $nMove · down $nDown · last $lastUv")
         if (notes.isNotEmpty()) sb.append("\nnotes: ").append(notes.joinToString(" | "))
@@ -584,6 +610,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     companion object {
         const val TAG = "isoplayer"
         const val FACETS = 6
+        const val DOME_RADIUS = 6f
         const val DOUBLE_MS = 300L
         const val HOLD_MS = 1500L
         const val BAR_W = 1760; const val BAR_H = 330

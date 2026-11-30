@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
-private const val VERSION = "0.8.1"
+private const val VERSION = "0.9.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -166,7 +166,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     override fun locked(): Boolean = locked
 
     override fun onTap() {
-        if (following) { stopFollowing(); return }
         toggleControls()
     }
 
@@ -292,7 +291,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fileAudio.getOrNull(i)?.let { (g, t) -> x.trackSelectionParameters = x.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(g, t)).build() }
     }
 
-    private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC")
+    private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU")
 
     /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
     private fun resolvedLayout(): Int {
@@ -301,6 +300,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
         val shape = if (vidH > 0) vidW.toFloat() / vidH else 0f
         return when {
+            has("vr180", "180x180", "180", "180sbs", "3dh") -> if (has("ou", "tab", "3dv") || shape in 0.01f..1.2f) 8 else 7
             vidMv -> 6
             has("hsbs", "h-sbs", "half-sbs", "halfsbs") -> 3
             has("hou", "h-ou", "htab", "half-ou", "halfou") -> 5
@@ -320,12 +320,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val auto = if (vidW == 0) 16f / 9f else when (l) { 2 -> (w / 2f) / h; 4 -> w / (h / 2f); else -> w / h }
         val asp = when (fileAspect) { 1 -> 16f / 9f; 2 -> 1.85f; 3 -> 2.39f; 4 -> 4f / 3f; else -> auto }
         val mode = when (l) {
-            2, 3 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
-            4, 5 -> SurfaceEntity.StereoMode.TOP_BOTTOM
-            6 -> if (settings.swapEyes) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
+            2, 3, 7 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
+            4, 5, 8 -> SurfaceEntity.StereoMode.TOP_BOTTOM
+            6 -> if (settings.swapEyes != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
-        xr.setFormat(mode, asp, false)
+        xr.setFormat(mode, asp, false, l == 7 || l == 8)
+        if (xr.domeMode && !controlsShown) controlsShown = true      // nothing to tap on a dome, so the bar stays
         fileInfo = (if (fileLayout == 0) "Detected: " else "Set to: ") + layoutNames[l] + (if (vidW > 0) " · ${vidW}×${vidH}" else "")
         if (screenReady && playingTitle != null) {
             if (xr.needsRebuild(settings)) x.clearVideoSurface()
@@ -398,7 +399,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun pushRender() {
         if (engine == 0L) return
         val s = settings
-        Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, s.swapEyes, s.brightness, s.convergence / 100f,
+        val swap = s.swapEyes != (s.curve >= 0.02f && xr.meshCurves)
+        Native.setRenderParams(engine, if (s.mode == 1) 1 else 0, swap, s.brightness, s.convergence / 100f,
             s.subDepth / 100f, s.subScale, s.subShift / 100f, s.zoom)
     }
 
@@ -470,8 +472,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; pbPlay(isPlaying) }
 
+    private fun lockNow() { if (xr.domeMode) return; locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
+
     private fun toggleControls() {
-        if (playingTitle == null) return
+        if (playingTitle == null || xr.domeMode) return
         controlsShown = !controlsShown
         xr.placeControls(controlsShown, drawerOpen)
     }
@@ -485,8 +489,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun startFollowing() {
         if (playingTitle == null || following) return
         following = true
+        xr.beginFollow()
+        // HUD mode: gestures only. Tap the picture if you want the bar back; it follows along too.
+        controlsShown = false; xr.placeControls(false, drawerOpen)
         followJob = lifecycleScope.launch {
-            while (following) { xr.recenter(); xr.layout(settings); xr.placeControls(controlsShown, drawerOpen); delay(50) }
+            while (following) {
+                if (xr.followStep()) { xr.layout(settings); if (controlsShown) xr.placeControls(true, drawerOpen) }
+                delay(16)
+            }
         }
     }
 
@@ -838,7 +848,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 IconBtn(Ic.center, "Recenter") { doRecenter() }
                                 IconBtn(Ic.curve, "Curve", role = if (curvePop || settings.curve >= 0.02f) ON else NORMAL) { curvePop = !curvePop }
                                 IconBtn(Ic.follow, "Follow my view", role = if (following) ON else NORMAL) { if (following) stopFollowing() else startFollowing() }
-                                IconBtn(Ic.lock, "Lock hand controls") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
+                                IconBtn(Ic.lock, "Lock hand controls") { lockNow() }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (k.topSeek) Time(positionMs)
@@ -935,7 +945,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Word("RECENTER") { doRecenter() }
                         Word(if (settings.curve < 0.02f) "CURVE OFF" else "CURVE %d%%".format((settings.curve * 100).toInt()), if (curvePop) Color.White else Color(0xFFAAB3C0)) { curvePop = !curvePop }
                         Word("FOLLOW", if (following) Color.White else Color(0xFFAAB3C0)) { if (following) stopFollowing() else startFollowing() }
-                        Word("LOCK") { locked = true; controlsShown = false; xr.placeControls(false, drawerOpen) }
+                        Word("LOCK") { lockNow() }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box {
