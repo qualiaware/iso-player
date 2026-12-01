@@ -65,6 +65,7 @@ data class Settings(
     val decoder: Int = 0,            // 0 auto, 1 single thread, 2 multi thread
     val showStats: Boolean = false,
     val alwaysResume: Boolean = true,
+    val keepOpened: Boolean = false, // files opened from another app ("Open with") join the library, or just play once
     val gallery: Boolean = true,
     val easyControls: Boolean = true,
     val smoothCurve: Boolean = false,
@@ -99,7 +100,7 @@ class Store(private val ctx: Context) {
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
                 o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepthV2", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
-                o.optBoolean("alwaysResume", true), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
+                o.optBoolean("alwaysResume", true), o.optBoolean("keepOpened", false), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
                 o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false), o.optInt("anaType", 0), o.optInt("anaMode2", 0), o.optDouble("anaShift", 0.0).toFloat(), o.optInt("fileRenderer", 0), o.optBoolean("handToggle", true), o.optDouble("followDim", 0.0).toFloat(),
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
@@ -111,7 +112,7 @@ class Store(private val ctx: Context) {
             .put("conv", s.convergence.toDouble()).put("zoom", s.zoom.toDouble()).put("width", s.width.toDouble()).put("dist", s.distance.toDouble())
             .put("height", s.height.toDouble()).put("curveAmt", s.curve.toDouble()).put("subDepthV2", s.subDepth.toDouble()).put("subScale", s.subScale.toDouble())
             .put("subShift", s.subShift.toDouble()).put("decoder", s.decoder).put("stats", s.showStats)
-            .put("alwaysResume", s.alwaysResume).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
+            .put("alwaysResume", s.alwaysResume).put("keepOpened", s.keepOpened).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
             .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("followDim", s.followDim.toDouble()).put("anaType", s.anaType).put("anaMode2", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
         p.edit().putString("settings", o.toString()).apply()

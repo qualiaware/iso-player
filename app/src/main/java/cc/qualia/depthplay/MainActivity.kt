@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.12.3"
+private const val VERSION = "0.12.4"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -214,7 +214,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val k = skin
             MaterialTheme(colorScheme = darkColorScheme(primary = k.fill, onPrimary = Color.Black, surface = k.panel, onSurface = k.fg, background = k.panel, onBackground = k.fg, secondaryContainer = k.btn, onSecondaryContainer = k.fg)) { Root() }
         }
-        intent?.data?.let { openUri(it, null, true) }
+        intent?.let { openFromApp(it) }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -222,7 +222,34 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.configureTracking()
     }
 
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); intent.data?.let { openUri(it, null, true) } }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openFromApp(intent) }
+
+    // A file opened from another app ("Open with ISO Player"). It joins the library only if Settings says so;
+    // otherwise it plays this once and is forgotten afterwards, unless it was already in the library.
+    private var onceUri: String? = null
+
+    private fun openFromApp(i: Intent) {
+        if (i.action != Intent.ACTION_VIEW) return
+        val uri = i.data ?: return
+        val nm = displayName(uri)
+        val type = i.type ?: contentResolver.getType(uri) ?: ""
+        if (!nm.endsWith(".iso", true) && !store.isVideo(nm) && !type.startsWith("video/") && type != "application/x-iso9660-image" && type != "application/x-cd-image" && type != "application/vnd.efi.iso") {
+            message = "ISO Player opens .iso disc images and video files. \"$nm\" isn't one of those."; return
+        }
+        if (playingTitle != null) stopPlayback()
+        privateView = false; libPath = ""; page = "library"
+        val known = recents.any { it.uri == uri.toString() } || scanned.any { it.first == uri.toString() }
+        openUri(uri, recents.firstOrNull { it.uri == uri.toString() }, true)
+        // keeping it needs lasting access to the file, which only some apps hand over
+        onceUri = if (known || settings.keepOpened) null else uri.toString()
+    }
+
+    private fun dropOnce() {
+        val u = onceUri ?: return
+        onceUri = null
+        store.forget(u); recents = store.recents()
+        try { contentResolver.releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+    }
 
     override fun onStop() {
         super.onStop()
@@ -654,6 +681,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         stopPlayback()
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null
+        dropOnce()
     }
 
     // ------------------------------------------------------------ playback
@@ -759,6 +787,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
         fetchCovers()
+        dropOnce()
     }
 
     private fun anaShader() = when (settings.anaMode) { 1 -> 1; 2 -> 2; 3 -> 0; else -> 3 }
@@ -1512,6 +1541,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             Text("Pinch and hold a title in the library to select it, then remove it from the list. The file itself is never touched.", color = dim, fontSize = 13.sp)
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
+            Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
             Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             StyleNames.withIndex().chunked(4).forEach { row ->

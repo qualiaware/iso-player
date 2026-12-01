@@ -11,6 +11,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 ## What it does
 
 - Opens a 3D Blu-ray .iso straight from device storage and plays it in stereo
+- Shows up under "Open with" for video files and .iso images in the Files app and elsewhere. Play once, or keep them in the library (a switch in Settings).
 - Point it at your movie folders, on the headset or on a computer or NAS on your network (SMB, with network scanning and a folder browser), and it lists every .iso and video file it finds, in one list or with their folders kept, with cover art or a frame from the video as the thumbnail
 - Sort the library by recent, name or type, and tick which kinds show up (discs, 3D, VR, 2D)
 - Pinch and hold a title to select it, then rename it, take it off the list, or move it to the private shelf. The files themselves are never touched.
