@@ -15,6 +15,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Point it at your movie folders, on the headset or on a computer or NAS on your network (SMB, with network scanning and a folder browser), and it lists every .iso and video file it finds, in one list or with their folders kept, with cover art or a frame from the video as the thumbnail
 - Sort the library by recent, name or type, and tick which kinds show up (discs, 3D, VR, 2D)
 - Pinch and hold a title to select it, then rename it, take it off the list, or move it to the private shelf. The files themselves are never touched.
+- A private shelf for things you'd rather keep off the main screen. Tap the "ISO Player" name at the top of the library to get there and back. It's a second list, not a vault.
 - Video files too: MV-HEVC, side-by-side, over-under and red/cyan anaglyph, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
 - 3D VR180 video files, with options for wider lenses (190, 200, 220, 360) and fisheye
 - A follow mode that keeps the screen parked in your view, HUD style, and remembers where you like it
@@ -30,15 +31,6 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Look at your left hand and pinch to flip follow on or off
 - VR video you can turn with a pinch and drag, and zoom with two hands
 - A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark, and the menus can wear them too.
-
-## The private shelf
-
-There's a second library for things you'd rather not have on the main screen. To get to it, tap the **ISO Player** name at the top of the library. Nothing lights up when you point at it, on purpose. The subtitle changes to "Private shelf" and the background gets a purple tint so you know where you are. Tap the name again, or the back arrow, to go back.
-
-- To move something there, pinch and hold it in the library to select it, then pick **Move to private**. From the shelf, the same thing moves it back.
-- Folders, network folders and files you add while you're on the shelf go straight onto the shelf.
-
-It's a second list, not a vault. There's no password, and the files themselves aren't hidden or moved.
 
 ## What it doesn't do
 
