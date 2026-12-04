@@ -67,16 +67,24 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Network shares (SMB): discs and video files straight off a computer or NAS, no copying
 - Network scanning, a share and folder browser, remembered computers, folders kept in the library (0.12.1)
 
+## Done in 0.13.0
+
+- Dolby Vision profile 5 coloured by the app, profile 7 remuxes play their HDR10 layer
+- Cutout (green and blue screens, auto, own colour, pick from the picture)
+- 3D sound through Android's spatializer for files and discs, sound delay per output, Bluetooth skipping fixed
+- Corner handles for resizing, a stronger push and pull, controls you can place, VR controls where you look
+- Folders made in the library, Keep main folder only, a details card for video files, default languages
+- Faster network reading for 8K VR, early seeks and resume over the network
+
 ## Next
 
-- **HDR tone mapping options** for HDR10 and HLG files, with a choice of curves, a brightness target and dithering so gradients don't band.
+- **HDR tone mapping options** for HDR10 and HLG files (Dolby Vision profile 5 already gets the app's own tone mapping), with a choice of curves, a brightness target and dithering so gradients don't band.
 
 - **Online subtitle search** (OpenSubtitles style) from inside the player. Subtitle files and text tracks are in as of 0.12.3, so this is next.
 
 - **MVC in MKV and MP4** (what MakeMKV gives you), in 3D. Right now those play flat.
-- The pointer for video files.
 - Picture subtitle files (.idx/.sub) and subtitle delay for tracks inside video files.
-- Two-hand pinch to resize that actually feels good. There's a first attempt in 0.7.
+- Two-hand resize that feels as good as the corner handles.
 - More retro skins for the controls, with proper bevels and textures.
 - Controls that curve toward you. The system window they live in can only be flat, so this means drawing them onto their own curved surface.
 

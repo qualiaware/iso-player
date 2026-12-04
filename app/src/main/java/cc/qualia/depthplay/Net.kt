@@ -32,7 +32,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.security.KeyStore
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -147,7 +152,8 @@ object Net {
         val id = uri.host ?: ""
         val segs = uri.pathSegments
         legacy[id]?.let { (sv, share) -> return Triple(servers[sv] ?: gone(), share, segs.joinToString("\\")) }
-        val s = servers[id] ?: gone()
+        // smb://<computer's address>/<share>/... (a link from another app) works when that computer is set up here
+        val s = servers[id] ?: servers.values.firstOrNull { it.host.equals(id, true) || it.host.substringBeforeLast(':').equals(id, true) } ?: gone()
         return Triple(s, segs.firstOrNull() ?: "", segs.drop(1).joinToString("\\"))
     }
     private fun gone(): Nothing = throw IOException("That computer isn't set up in the app any more.")
@@ -239,36 +245,77 @@ object Net {
 
     // ------------------------------------------------------------ reading: big blocks, a few of them cached
 
-    /** One open file on a share. Reads come out of 1 MB blocks; the last 24 blocks stay around for the two streams of a 3D disc. */
+    /** What reading from shares has cost since the app started: bytes fetched, and how long the video player sat waiting for them. */
+    object Meter {
+        val bytes = AtomicLong(); val waitNanos = AtomicLong(); val opens = AtomicLong()
+    }
+
+    /**
+     * One open file on a share. Reads come out of 1 MB blocks; the last 32 blocks stay around for the two streams of a 3D disc.
+     * When a stream reads on in order, the next blocks are asked for ahead of time on a few worker threads, so several
+     * requests are on the network at once instead of one round trip per megabyte (that alone held Wi-Fi reads to ~20 MB/s,
+     * less than an 8K VR180 file at 150-240 Mb/s needs).
+     */
     class Remote(private val server: Server, private val share: String, private val path: String) {
-        private var file = openFile()
+        @Volatile private var file = openFile().also { Meter.opens.incrementAndGet() }
         val size: Long = file.fileInformation.standardInformation.endOfFile
-        private val cache = object : LinkedHashMap<Long, ByteArray>(32, 0.75f, true) {
-            override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, ByteArray>?) = size > 24
+        private val cache = object : LinkedHashMap<Long, ByteArray>(48, 0.75f, true) {
+            override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, ByteArray>?) = size > 32
         }
+        // blocks asked for ahead of time, and the last block each stream read (two streams for a 3D disc, plus a spare)
+        private val coming = HashMap<Long, Future<ByteArray>>()
+        private val heads = longArrayOf(-9, -9, -9); private var nextHead = 0
+        @Volatile private var closed = false
 
         private fun openFile() = withDisk(server, share) { d ->
             d.openFile(path, setOf(AccessMask.GENERIC_READ), null, setOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, null)
         }
 
+        private fun want(i: Long) = minOf(BLOCK.toLong(), size - i * BLOCK).toInt().coerceAtLeast(0)
+
+        /** One block straight off the share, no retry (worker threads). */
+        private fun fetch(i: Long, f: com.hierynomus.smbj.share.File): ByteArray {
+            val want = want(i); val b = ByteArray(want); var got = 0
+            while (got < want) { val n = f.read(b, i * BLOCK + got, got, want - got); if (n <= 0) break; got += n }
+            Meter.bytes.addAndGet(got.toLong())
+            return if (got == want) b else b.copyOf(got)
+        }
+
         private fun block(i: Long): ByteArray {
             cache[i]?.let { return it }
+            coming.remove(i)?.let { f -> try { return f.get().also { cache[i] = it } } catch (e: Exception) { } }   // failed ahead: read it here, with a retry
             val start = i * BLOCK
-            val want = minOf(BLOCK.toLong(), size - start).toInt().coerceAtLeast(0)
+            val want = want(i)
             val b = ByteArray(want)
             var got = 0; var retried = false
             while (got < want) {
                 val n = try { file.read(b, start + got, got, want - got) } catch (e: Exception) {
                     if (retried) throw IOException(e); retried = true
-                    try { file = withDisk(server, share) { d -> d.openFile(path, setOf(AccessMask.GENERIC_READ), null, setOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, null) } } catch (e2: Exception) { throw IOException(e2) }
+                    try { file = openFile() } catch (e2: Exception) { throw IOException(e2) }
                     continue
                 }
                 if (n <= 0) break
                 got += n
             }
+            Meter.bytes.addAndGet(got.toLong())
             val r = if (got == want) b else b.copyOf(got)
             cache[i] = r
             return r
+        }
+
+        /** Block [i] is about to be read: if that carries a stream on in order, ask for the blocks after it. */
+        private fun ahead(i: Long) {
+            val h = heads.indexOfFirst { it == i - 1 || it == i }
+            if (h < 0) { heads[nextHead] = i; nextHead = (nextHead + 1) % heads.size; return }
+            heads[h] = i
+            // after a seek, drop requests nobody is reading towards any more (a head's own block is about to be read: keep it)
+            coming.entries.removeAll { (k, f) -> heads.none { k >= it && k <= it + AHEAD }.also { if (it) f.cancel(false) } }
+            val f = file
+            for (k in i + 1..i + AHEAD) {
+                if (k * BLOCK >= size) break
+                if (cache.containsKey(k) || coming.containsKey(k)) continue
+                coming[k] = pool.submit(Callable { if (closed) throw IOException("closed"); fetch(k, f) })
+            }
         }
 
         @Synchronized
@@ -276,7 +323,9 @@ object Net {
             if (pos >= size) return -1
             var done = 0
             while (done < len && pos + done < size) {
-                val p = pos + done; val i = p / BLOCK; val b = block(i)
+                val p = pos + done; val i = p / BLOCK
+                if (p == i * BLOCK || done == 0) ahead(i)
+                val b = block(i)
                 val inb = (p - i * BLOCK).toInt()
                 if (inb >= b.size) break
                 val n = minOf(len - done, b.size - inb)
@@ -286,8 +335,19 @@ object Net {
             return done
         }
 
-        fun close() { try { file.close() } catch (e: Exception) { } }
+        fun close() {
+            closed = true
+            synchronized(this) { coming.values.forEach { it.cancel(false) }; coming.clear(); cache.clear() }
+            try { file.close() } catch (e: Exception) { }
+        }
     }
+
+    /** Blocks asked for ahead of a stream, and the worker threads that fetch them (shared by every open file). */
+    private const val AHEAD = 8
+    private val pool by lazy {
+        Executors.newFixedThreadPool(6) { r -> Thread(r, "smb-ahead").apply { isDaemon = true } }
+    }
+    private val closer by lazy { Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "smb-close").apply { isDaemon = true } } }
 
     private const val BLOCK = 1 shl 20
 
@@ -306,13 +366,20 @@ object Net {
         }, Handler(fdThread.looper))
     }
 
-    /** For the video player. */
+    /**
+     * For the video player. The player closes and reopens its source each time it jumps within the file (to the index,
+     * between tracks, on a seek); the open file and its cached blocks are kept for a few seconds so that doesn't start over.
+     */
     class Reader : BaseDataSource(true) {
-        private var r: Remote? = null; private var uri: Uri? = null; private var pos = 0L; private var left = 0L
+        private var r: Remote? = null; private var rUri: Uri? = null; private var uri: Uri? = null; private var pos = 0L; private var left = 0L
+        private var closing: ScheduledFuture<*>? = null; private var gen = 0
         override fun open(spec: DataSpec): Long {
             transferInitializing(spec)
+            val rr = synchronized(this) {
+                closing?.cancel(false); closing = null; gen++
+                r?.takeIf { rUri == spec.uri } ?: run { r?.close(); remote(spec.uri).also { r = it; rUri = spec.uri } }
+            }
             uri = spec.uri
-            val rr = (if (r != null && uri == spec.uri) r else null) ?: remote(spec.uri).also { r = it }
             pos = spec.position
             if (pos > rr.size) throw androidx.media3.datasource.DataSourceException(androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             left = if (spec.length != C.LENGTH_UNSET.toLong()) spec.length else rr.size - pos
@@ -322,13 +389,23 @@ object Net {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
             if (left == 0L) return C.RESULT_END_OF_INPUT
+            val t0 = System.nanoTime()
             val n = r!!.read(pos, buffer, offset, minOf(length.toLong(), left).toInt())
+            Meter.waitNanos.addAndGet(System.nanoTime() - t0)
             if (n <= 0) return C.RESULT_END_OF_INPUT
             pos += n; left -= n; bytesTransferred(n)
             return n
         }
         override fun getUri(): Uri? = uri
-        override fun close() { if (uri != null) { uri = null; transferEnded() }; r?.close(); r = null }
+        override fun close() {
+            if (uri != null) { uri = null; transferEnded() }
+            synchronized(this) {
+                val rr = r ?: return
+                closing?.cancel(false)
+                val g = ++gen
+                closing = closer.schedule({ synchronized(this) { if (gen == g && r === rr) { r = null; rUri = null; rr.close() } } }, 4, TimeUnit.SECONDS)
+            }
+        }
     }
 
     class Factory : DataSource.Factory { override fun createDataSource(): DataSource = Reader() }

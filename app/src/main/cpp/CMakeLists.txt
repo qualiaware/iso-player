@@ -6,6 +6,10 @@ set(TP ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+# Source paths end up in the library through __FILE__ (libbluray's messages); keep only paths relative to the project,
+# so an APK handed to others doesn't carry the folders it was built in.
+get_filename_component(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+add_compile_options("-ffile-prefix-map=${PROJECT_ROOT}=." "-fmacro-prefix-map=${PROJECT_ROOT}=.")
 
 # ---- edge264 (unity build of one translation unit) ----
 add_library(edge264 STATIC ${TP}/edge264/src/edge264.c)

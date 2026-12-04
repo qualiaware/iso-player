@@ -25,7 +25,12 @@ object Native {
                                  subDepth: Float, subScale: Float, subShiftY: Float, zoom: Float)
     external fun setSubDelay(h: Long, ms: Int)
     external fun setVolume(h: Long, v: Float)
-    external fun ffaCreate(codec: String): Long
+    /** Disc sound: 2 mixed to stereo, 8 kept as 7.1 surround for the system's spatializer. */
+    external fun setAudioChannels(h: Long, ch: Int)
+    /** Seconds the disc's sound is held back (+) or brought forward (-) against the picture. */
+    external fun setAudioDelay(h: Long, sec: Float)
+    external fun ffaCreate(codec: String, maxChannels: Int): Long
+    external fun ffaChannels(h: Long): Int
     external fun ffaDecode(h: Long, input: java.nio.ByteBuffer, offset: Int, size: Int, out: java.nio.ByteBuffer): Int
     external fun ffaRate(h: Long): Int
     external fun ffaReset(h: Long)

@@ -71,14 +71,20 @@ public:
     std::shared_ptr<VideoFrame> frameForDisplay(int64_t& waitUs);
     std::shared_ptr<SubPicture> subtitleNow();
 
-    // Audio sink side: fill interleaved stereo float at 48 kHz. latencySec = time until these samples are heard.
+    // Audio sink side: fill interleaved float at 48 kHz, [ch] channels (2 stereo, 8 for 7.1 surround). latencySec = time
+    // until these samples are heard.
     void setVolume(float v) { gain_ = v < 0 ? 0 : v; }
-    void pullAudio(float* out, int frames, double latencySec) {
-        pullAudioRaw(out, frames, latencySec);
+    void pullAudio(float* out, int frames, double latencySec, int ch = 2) {
+        pullAudioRaw(out, frames, latencySec, ch);
         float g = gain_;
-        if (g != 1.f) for (int i = 0; i < frames * 2; i++) { float x = out[i] * g; out[i] = x > 1.f ? 1.f : x < -1.f ? -1.f : x; }
+        if (g != 1.f) for (int i = 0; i < frames * ch; i++) { float x = out[i] * g; out[i] = x > 1.f ? 1.f : x < -1.f ? -1.f : x; }
     }
-    void pullAudioRaw(float* out, int frames, double latencySec);
+    void pullAudioRaw(float* out, int frames, double latencySec, int ch = 2);
+    /** 2: everything mixed to stereo. 8: surround kept as 7.1 (for the system's spatializer); stereo tracks stay on the front pair. */
+    std::atomic<int> outCh_{2};
+    /** Seconds the sound is held back against the picture (+) or brought forward (-), for wireless headphones. */
+    std::atomic<double> audioDelay_{0.0};
+    std::atomic<int64_t> syncFixes_{0};
 
     // Test hook: no clock, frames are handed out as fast as they decode and audio is discarded.
     void setFreeRun(bool f) { freeRun_ = f; }
@@ -86,7 +92,7 @@ public:
 private:
     struct Au { uint32_t serial; int64_t pts; bool eos = false; std::vector<uint8_t> data; };
     struct APkt { uint32_t serial; int64_t pts; uint8_t extId; std::vector<uint8_t> data; };
-    struct AudioChunk { uint32_t serial; int64_t pts; std::vector<float> s; size_t pos = 0; };
+    struct AudioChunk { uint32_t serial; int64_t pts; std::vector<float> s; size_t pos = 0; int ch = 2; };
 
     void demuxLoop();
     void videoLoop();

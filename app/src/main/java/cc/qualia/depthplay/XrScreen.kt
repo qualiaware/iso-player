@@ -192,6 +192,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private val ui = Handler(Looper.getMainLooper())
 
     val available: Boolean get() = session != null
+    /** The screen was placed from head tracking (not a guess from the app window, as happens while tracking is still starting). */
+    val placedByHead: Boolean get() = anchor == "head tracking"
+    /** Head tracking is running now. */
+    fun headReady(): Boolean = headPose() != null
 
     fun init(): Boolean {
         if (session != null) return true
@@ -261,7 +265,12 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private fun centre(st: Settings): Vector3 = head + forward * st.distance + upDir() * st.height
 
     private var meshOk = true
-    private fun kindFor(st: Settings) = if (dome) (if (domeFov == 180f && !fisheye) 3 else 4) else if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
+    /**
+     * The app's renderer draws this picture (cutout, or the App renderer setting). For VR that means the app's own dome mesh,
+     * the shape that path was made for, never the system's hemisphere.
+     */
+    var appPicture = false
+    private fun kindFor(st: Settings) = if (dome) (if (domeFov == 180f && !fisheye && !appPicture) 3 else 4) else if (st.curve < 0.02f) 0 else if (meshOk) 2 else if (disc) 1 else 0
     // Curve is the angle the picture wraps through, up to about 100 degrees at full.
     private fun radiusFor(st: Settings) = st.width / (st.curve.coerceIn(0.02f, 1f) * 1.75f)
 
@@ -313,7 +322,19 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         }
     }
 
+    /** Half the straight-line width of the picture (the chord, when curved) and how far its side edges bend toward the viewer. */
+    private fun edgeOf(st: Settings): Pair<Float, Float> {
+        if (st.curve < 0.02f || builtKind == 0) return st.width / 2f to 0f
+        val r = radiusFor(st); val half = st.width / r / 2f
+        return r * sin(half) to (r - r * cos(half))
+    }
+    /** How much of the picture's width the chord is: 1 when flat. */
+    private fun chordShare(st: Settings): Float = 2f * edgeOf(st).first / st.width.coerceAtLeast(0.01f)
+    /** The corner handles' reach: how close to a corner the pointer has to be, in metres. */
+    private fun cornerReach(st: Settings) = (st.width * 0.07f).coerceIn(0.10f, 0.32f)
+
     // A curved sheet or custom dome doesn't receive pointer events, so an unseen flat one behind it takes them.
+    // Flat and curved screens get one a little bigger than the picture too, so the corner handles can be found just outside it.
     private fun ensureProxy(s: Session, size: FloatSize2d, z: Float) {
         try {
             val p = proxy ?: SurfaceEntity.create(s, Pose.Identity, SurfaceEntity.Shape.Quad(size), SurfaceEntity.StereoMode.MONO).also {
@@ -361,10 +382,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         facets.forEach { try { if (it.stereoMode != stereo) it.stereoMode = stereo } catch (t: Throwable) { note("stereo: $t") } }
         val k = facets.size
         if (builtKind >= 3) root?.setPose(domePose())      // the dome is centred on the viewer, unless it has been pushed or turned
-        if (builtKind != 2 && builtKind != 4) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
+        if (builtKind == 3) { try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null }
         when (builtKind) {
             3 -> { }
-            0 -> { facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity) }
+            0 -> {
+                facets[0].shape = SurfaceEntity.Shape.Quad(FloatSize2d(w, h)); facets[0].setPose(Pose.Identity)
+                val m = cornerReach(st) * 1.6f
+                ensureProxy(s, FloatSize2d(w + m, h + m), -0.01f)
+            }
             4 -> {
                 val key = "$domeFov/$fisheye/${st.meshVariant}"
                 if (key != domeKey) { try { facets[0].shape = domeMesh(st); domeKey = key } catch (t: Throwable) { note("dome: $t") } }
@@ -372,10 +397,13 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             }
             2 -> {
                 try { facets[0].shape = curvedMesh(w, h, radiusFor(st), st) } catch (t: Throwable) { note("mesh: $t") }
-                val r = radiusFor(st); val chord = 2f * r * sin((w / r) / 2f)
-                ensureProxy(s, FloatSize2d(chord * 0.96f, h * 0.96f), -0.03f)
+                // in front of the bent-in edges, so it catches the pointer all the way to the corners (hits are worked out on the curve itself)
+                val (half, sag) = edgeOf(st); val m = cornerReach(st) * 1.6f
+                ensureProxy(s, FloatSize2d(half * 2f + m, h + m), sag + 0.01f)
             }
             else -> {
+                val (half, sag) = edgeOf(st); val m = cornerReach(st) * 1.6f
+                ensureProxy(s, FloatSize2d(half * 2f + m, h + m), sag + 0.01f)
                 val radius = radiusFor(st)
                 val step = (w / radius) / k
                 val facetW = 2f * radius * sin(step / 2f)
@@ -388,7 +416,8 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 }
             }
         }
-        try { s.scene.spatialEnvironment.preferredPassthroughOpacity = (1f - st.roomDim).coerceIn(0.03f, 1f) } catch (t: Throwable) { }
+        // a cutout shows the room through the cut-out backdrop, so the room isn't dimmed then
+        try { s.scene.spatialEnvironment.preferredPassthroughOpacity = if (cutout) 1f else (1f - st.roomDim).coerceIn(0.03f, 1f) } catch (t: Throwable) { }
         placeSubs(st)
         return created
     }
@@ -434,11 +463,14 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             if (dome) {
                 target = head + forward * 2.5f - upDir() * 0.55f; scale = 1.1f / subPanelW.coerceAtLeast(0.01f)
             } else {
-                val bottom = centre(st) + upDir() * (-h / 2f + h * (0.13f + st.subShift / 100f))
+                // The panel's bottom edge (where the text sits) goes just inside the picture's bottom, so the panel never
+                // reaches down over the control bar: on wide 2.39:1 pictures it used to, and caught pinches meant for the sliders.
+                val bottom = centre(st) + upDir() * (-h / 2f + h * (0.05f + st.subShift / 100f))
                 val gap = st.subDepth / 100f * w; val ipd = 0.063f
                 val f = (if (gap < 0f) ipd / (ipd - gap) else ipd / (ipd - gap.coerceAtMost(0.05f))).coerceIn(0.25f, 1.5f)
-                target = head + (bottom - head) * f
                 scale = f * w * 0.9f * st.subScale / subPanelW.coerceAtLeast(0.01f)
+                val panelH = (p.size.height.takeIf { it > 0f } ?: subPanelW * SUB_H / SUB_W) * scale
+                target = head + (bottom - head) * f + upDir() * (panelH / 2f)
             }
             p.setPose(Pose(target, facing()))
             p.setScale(scale)
@@ -450,7 +482,10 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     // ------------------------------------------------------------------ gestures on the picture
 
-    private class Ptr(val t0: Long, val dir0: Vector3, val origin0: Vector3) { var moved = false; var dragging = false; var grabDist = 0f }
+    private class Ptr(val t0: Long, val dir0: Vector3, val origin0: Vector3) {
+        var moved = false; var dragging = false; var grabDist = 0f; var handDepth0 = 0f
+        var corner = -1; var w0 = 0f; var reach0 = 0f; var wSmooth = 0f
+    }
     private val ptrs = HashMap<Any, Ptr>()
     private var lastTapAt = 0L
     private var pendingTap: Runnable? = null
@@ -503,6 +538,54 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         return if (u in 0f..1f && v in 0f..1f) u to v else null
     }
 
+    /**
+     * Where a ray lands on a VR dome, as (u, v) across one eye's picture: equirectangular over the lens width, or a fisheye
+     * circle. Follows the dome's turn and zoom. Null when it misses the picture.
+     */
+    private fun domeUV(origin: Vector3, dir: Vector3): Pair<Float, Float>? {
+        val pose = domePose(); val c = pose.translation; val d = dir.toNormalized()
+        // the far side of the dome's sphere from where the ray starts
+        val o = origin - c; val b = o.dot(d); val disc = b * b - (o.dot(o) - DOME_RADIUS * DOME_RADIUS)
+        if (disc < 0f) return null
+        val t = -b + kotlin.math.sqrt(disc); if (t <= 0f) return null
+        val l = (pose.rotation.inverse * (o + d * t)).toNormalized()          // in the dome's own axes, -Z is its middle
+        val half = Math.toRadians(domeFov / 2.0).toFloat()
+        val (u, v) = if (fisheye) {
+            val th = kotlin.math.acos((-l.z).coerceIn(-1f, 1f)); val phi = kotlin.math.atan2(l.y, l.x); val r = th / half
+            (0.5f + 0.5f * r * cos(phi)) to (0.5f - 0.5f * r * sin(phi))
+        } else {
+            val lon = kotlin.math.atan2(l.x, -l.z); val lat = kotlin.math.asin(l.y.coerceIn(-1f, 1f))
+            (lon / (2f * half) + 0.5f) to (0.5f - lat / Math.PI.toFloat())
+        }
+        return if (u in 0f..1f && v in 0f..1f) u to v else null
+    }
+
+    /** Where a ray meets the plane through the picture's four corners, as metres right of and above its centre. */
+    private fun cornerPlaneHit(origin: Vector3, dir: Vector3, st: Settings): Pair<Float, Float>? {
+        val q = facing(); val (_, sag) = edgeOf(st)
+        val n = q * Vector3(0f, 0f, 1f); val c = centre(st) + n * sag
+        val denom = dir.dot(n); if (kotlin.math.abs(denom) < 1e-4f) return null
+        val t = (c - origin).dot(n) / denom; if (t <= 0f) return null
+        val d = origin + dir * t - c
+        return d.dot(q * Vector3(1f, 0f, 0f)) to d.dot(q * Vector3(0f, 1f, 0f))
+    }
+
+    /** Which corner the ray is near: 0 top left, 1 top right, 2 bottom left, 3 bottom right, -1 none. */
+    private fun cornerAt(origin: Vector3, dir: Vector3, st: Settings): Int {
+        if (dome || builtKind == 3 || builtKind == 4 || !st.easyControls || events.locked()) return -1
+        val (x, y) = cornerPlaneHit(origin, dir, st) ?: return -1
+        val half = edgeOf(st).first; val hh = st.width / aspect / 2f; val r = cornerReach(st)
+        val ax = kotlin.math.abs(x); val ay = kotlin.math.abs(y)
+        if (ax < half - r || ay < hh - r || ax > half + r * 0.8f || ay > hh + r * 0.8f) return -1
+        return (if (y > 0f) 0 else 2) + (if (x > 0f) 1 else 0)
+    }
+
+    /** The size a corner drag asks for: the hit projected onto the line from the centre through the corner. */
+    private fun cornerWidth(x: Float, y: Float, st: Settings): Float {
+        val ux = chordShare(st) / 2f; val uy = 1f / (2f * aspect)
+        return (kotlin.math.abs(x) * ux + kotlin.math.abs(y) * uy) / (ux * ux + uy * uy)
+    }
+
     private fun onInput(ev: InputEvent) {
         val st = events.settings()
         val key: Any = ev.pointerType
@@ -514,11 +597,25 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             InputEvent.Action.HOVER_EXIT, InputEvent.Action.CANCEL -> events.onCursor(0f, 0f, false)
             else -> { }
         }
+        // corner handles: faded in while the pointer is near a corner, and while one is being dragged
+        when (ev.action) {
+            InputEvent.Action.HOVER_ENTER, InputEvent.Action.HOVER_MOVE -> if (ptrs.isEmpty()) showCorner(cornerAt(ev.origin, ev.direction, st), false)
+            InputEvent.Action.HOVER_EXIT -> if (ptrs.values.none { it.corner >= 0 }) showCorner(-1, false)
+            else -> { }
+        }
         if (ev.action == InputEvent.Action.DOWN) onDrop?.let { it(); return }
         when (ev.action) {
             InputEvent.Action.DOWN -> {
-                ptrs[key] = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
+                val np = Ptr(System.currentTimeMillis(), ev.direction, ev.origin)
+                ptrs[key] = np
                 if (events.locked()) startHold(ev, st)
+                else if (ptrs.size == 1 && cornerAt(ev.origin, ev.direction, st).also { np.corner = it } >= 0) {
+                    // a corner handle: from here the corner follows the hand and the screen grows or shrinks about its centre
+                    val hit = cornerPlaneHit(ev.origin, ev.direction, st)
+                    np.w0 = st.width; np.wSmooth = st.width; np.reach0 = hit?.let { cornerWidth(it.first, it.second, st) }?.coerceAtLeast(0.2f) ?: st.width
+                    np.moved = true
+                    showCorner(np.corner, true)
+                }
                 else if (ptrs.size == 2 && st.easyControls) {
                     val l = ptrs.values.toList()
                     resizeSep0 = angle(l[0].dir0, l[1].dir0).coerceAtLeast(1f); resizeW0 = st.width; domePush0 = domePush
@@ -527,6 +624,15 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             }
             InputEvent.Action.MOVE -> {
                 val p = ptrs[key] ?: return
+                if (p.corner >= 0) {
+                    if (events.locked() || ptrs.size != 1) return
+                    val hit = cornerPlaneHit(ev.origin, ev.direction, st) ?: return
+                    val want = (p.w0 * cornerWidth(hit.first, hit.second, st) / p.reach0).coerceIn(MIN_W, MAX_W)
+                    p.wSmooth += (want - p.wSmooth) * 0.55f          // a little smoothing so the edge doesn't shiver with the hand
+                    events.onPlaced(null, p.wSmooth, false)
+                    showCorner(p.corner, true)
+                    return
+                }
                 if (!p.moved && angle(ev.direction, p.dir0) > 2.5f) {
                     p.moved = true
                     if (!events.locked()) cancelHold()      // while locked the hold keeps counting even if the hand drifts
@@ -534,6 +640,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                         // Grab: from here the screen centre rides on the pointing ray at the distance it was grabbed.
                         val c = centre(st)
                         p.dragging = true; p.grabDist = (c - ev.origin).length
+                        p.handDepth0 = (ev.origin - head).dot(ev.direction.toNormalized())
                         forward = (c - head).toNormalized()
                         events.onPlaced((c - head).length, null, false)
                     }
@@ -561,9 +668,13 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 if (ptrs.size == 2 && st.easyControls && resizeSep0 > 0f) {
                     val dirs = ptrs.entries.map { if (it.key == key) ev.direction else (lastDir[it.key] ?: it.value.dir0) }
                     val sep = angle(dirs[0], dirs[1])
-                    events.onPlaced(null, (resizeW0 * sep / resizeSep0).coerceIn(1f, 8f), false)
+                    events.onPlaced(null, (resizeW0 * sep / resizeSep0).coerceIn(MIN_W, MAX_W), false)
                 } else if (p.dragging) {
-                    val target = ev.origin + ev.direction.toNormalized() * p.grabDist
+                    // pulling the hand in or pushing it out moves the screen more than the hand moves, more so the further away it is
+                    val dirN = ev.direction.toNormalized()
+                    val handMove = (ev.origin - head).dot(dirN) - p.handDepth0
+                    val gain = (1f + PUSH_GAIN * p.grabDist).coerceIn(1.8f, 4f)
+                    val target = ev.origin + dirN * (p.grabDist + handMove * (gain - 1f)).coerceAtLeast(0.3f)
                     val d = target - head
                     if (d.length > 0.5f) { forward = d.toNormalized(); events.onPlaced(d.length.coerceIn(1.2f, 12f), null, false) }
                 }
@@ -574,11 +685,16 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                 lastDir.remove(key)
                 cancelHold()
                 if (ptrs.isEmpty()) resizeSep0 = 0f
+                if (p.corner >= 0) { showCorner(cornerAt(ev.origin, ev.direction, st), false); events.onPlaced(null, null, true); return }
                 if (events.locked()) return
                 if (p.dragging || p.moved) { events.onPlaced(null, null, true); return }
                 if (ev.action == InputEvent.Action.CANCEL) return
                 val now = System.currentTimeMillis()
                 if (now - p.t0 > 450) return
+                val uv = if (dome) null else hitUV(ev.origin, ev.direction, st)
+                if (!dome && uv == null) return        // the margin round the picture is only there for the corner handles
+                if (uv != null) onPickTap?.let { if (it(uv.first, uv.second)) return }
+                if (dome) onPickTap?.let { pick -> domeUV(ev.origin, ev.direction)?.let { (u, v) -> if (pick(u, v)) return } }
                 if (!st.easyControls) { events.onTap(); return }
                 if (now - lastTapAt < DOUBLE_MS && pendingTap != null) {
                     pendingTap?.let { ui.removeCallbacks(it) }; pendingTap = null; lastTapAt = 0
@@ -626,6 +742,80 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         } catch (t: Throwable) { note("ring: $t") }
     }
     private fun hideRing() { try { ring?.setEnabled(false) } catch (t: Throwable) { } }
+
+    /** Set while the cutout colour is being picked: the next tap on the picture goes here (u, v across one eye) instead. */
+    var onPickTap: ((Float, Float) -> Boolean)? = null
+    /** A cutout is on: the room stays undimmed so it shows through the cut-out backdrop. */
+    var cutout = false
+
+    // ---- corner handles: hidden until the pointer comes near a corner, then a soft arc hugging it from outside
+    private var handle: PanelEntity? = null
+    private var handleView: CornerView? = null
+    private var handleCorner = -1
+    private var handleA = 0f; private var handleWant = 0f
+    private var handleTick: Runnable? = null
+
+    private fun showCorner(corner: Int, active: Boolean) {
+        val s = session ?: return
+        if (corner < 0) { handleWant = 0f; animateHandle(); return }
+        try {
+            if (handle == null) {
+                val v = CornerView(activity); handleView = v
+                handle = PanelEntity.create(s, v, IntSize2d(HANDLE_PX, HANDLE_PX), "corner-handle").also { it.parent = s.scene.activitySpace; it.setAlpha(0f) }
+            }
+            val p = handle ?: return
+            val st = events.settings()
+            val (half, sag) = edgeOf(st); val hh = st.width / aspect / 2f
+            val sx = if (corner % 2 == 1) 1f else -1f; val sy = if (corner < 2) 1f else -1f
+            val q = facing()
+            // just behind the frame that takes the pointer, so the handle never gets in the way of a pinch
+            val frameZ = if (sag > 0f) sag + 0.01f else -0.01f
+            val pos = centre(st) + q * Vector3(sx * half, sy * hh, frameZ - 0.006f)
+            val size = cornerReach(st) * 2.2f
+            val base = p.size.width.takeIf { it > 0f } ?: 0.2f
+            try { p.setScale(size / base) } catch (t: Throwable) { }
+            p.setPose(Pose(pos, q))
+            handleView?.let { if (it.corner != corner || it.active != active) { it.corner = corner; it.active = active; it.invalidate() } }
+            if (handleCorner != corner) handleA = handleA.coerceAtMost(0.35f)
+            handleCorner = corner
+            p.setEnabled(true)
+            handleWant = 1f; animateHandle()
+        } catch (t: Throwable) { note("handle: $t") }
+    }
+
+    private fun animateHandle() {
+        if (handleTick != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                val p = handle
+                handleA += (handleWant - handleA) * 0.28f
+                if (kotlin.math.abs(handleWant - handleA) < 0.02f) handleA = handleWant
+                try { p?.setAlpha(handleA); if (handleA <= 0f) { p?.setEnabled(false); handleCorner = -1 } } catch (t: Throwable) { }
+                if (handleA != handleWant) ui.postDelayed(this, 16) else handleTick = null
+            }
+        }
+        handleTick = tick; ui.post(tick)
+    }
+
+    /** A quarter arc round the outside of one corner, with a faint dark rim so it reads against bright pictures. */
+    private class CornerView(ctx: Context) : View(ctx) {
+        var corner = 0; var active = false
+        private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; color = 0x66000000 }
+        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+        init { setBackgroundColor(0x00000000); setLayerType(LAYER_TYPE_HARDWARE, null) }
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat(); val k = w * 0.20f; val r = k + w * 0.09f
+            val sx = if (corner % 2 == 1) -1f else 1f; val sy = if (corner < 2) 1f else -1f     // towards the inside of the picture
+            val cx = w / 2f + sx * k; val cy = w / 2f + sy * k
+            val start = when (corner) { 0 -> 180f; 1 -> 270f; 3 -> 0f; else -> 90f }
+            val oval = android.graphics.RectF(cx - r, cy - r, cx + r, cy + r)
+            val sw = w * (if (active) 0.075f else 0.06f)
+            rim.strokeWidth = sw + w * 0.025f; arc.strokeWidth = sw
+            arc.color = if (active) 0xFFFFFFFF.toInt() else 0xE6F2F4F8.toInt()
+            c.drawArc(oval, start + 4f, 82f, false, rim)
+            c.drawArc(oval, start + 4f, 82f, false, arc)
+        }
+    }
 
     private var toast: PanelEntity? = null
     private var toastView: ToastView? = null
@@ -734,13 +924,23 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             val cur = panel.sizeInPixels
             if (cur.width != wPx || cur.height != hPx) panel.sizeInPixels = IntSize2d(wPx, hPx)
             if (!haveAnchor) recenter()
-            val barW = (st.width * 0.62f).coerceIn(0.9f, 3.4f)                 // metres across for the bar itself
+            val gh = if (dome) gazeBarHead else null
+            val barW = if (gh != null) GAZE_BAR_W else (st.width * 0.62f).coerceIn(0.9f, 3.4f)   // metres across for the bar itself
             val scale = barW / (BAR_W * mPerPx)
             try { panel.setScale(scale) } catch (t: Throwable) { note("scale: $t") }
             val u = scale * mPerPx                                             // metres per pixel as shown
-            val q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -12f)
-            val h = st.width / aspect
-            val barCentre = centre(st) - upDir() * (h / 2f + 0.02f * st.width + BAR_H * u / 2f) - forward * 0.08f
+            val q: Quaternion; val barCentre: Vector3
+            if (gh != null) {
+                // a little below the line of sight, tilted up toward the eyes
+                val saved = forward; forward = gazeBarFwd; val face = facing(); forward = saved
+                val down = face * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -GAZE_BAR_DOWN)
+                q = down                                              // square on to the line from the eyes
+                barCentre = gh + (down * Vector3(0f, 0f, -1f)) * GAZE_BAR_DIST
+            } else {
+                q = facing() * Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), -12f)
+                val h = st.width / aspect
+                barCentre = centre(st) - upDir() * (h / 2f + 0.02f * st.width + BAR_H * u / 2f + st.barDrop) - forward * st.barForward
+            }
             // an in-window drawer grows down and to the right; the pop-up row grows up, so the buttons never move under the pointer
             val grow = if (drawer && dp == null) -(hPx - BAR_H) / 2f * u else barExtra / 2f * u
             val pos = barCentre + (q * Vector3(1f, 0f, 0f)) * ((wPx - BAR_W) / 2f * u) + (q * Vector3(0f, 1f, 0f)) * grow
@@ -752,15 +952,39 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                     val dpx = dp.sizeInPixels
                     val du = (if (dpx.width > 0) dp.size.width / dpx.width else mPerPx) * scale
                     try { dp.setScale(scale) } catch (t: Throwable) { }
-                    val dq = q * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -DRAWER_ANGLE)
-                    val hinge = barCentre + (q * Vector3(1f, 0f, 0f)) * (BAR_W / 2f * u + 0.03f)
-                    val top = BAR_H * u / 2f + DRAWER_H * du * 0.25f
-                    val c = hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f) + (q * Vector3(0f, 1f, 0f)) * (top - DRAWER_H * du / 2f)
-                    dp.setPose(Pose(c, dq))
+                    if (st.drawerBeside && dome) {
+                        // VR: "beside the screen" means up, the way the panel sits up beside a flat screen above its bar.
+                        // Here it stands on the right end of the bar, square on, at the same arm's length.
+                        val c = barCentre + (q * Vector3(0f, 1f, 0f)) * (BAR_H * u / 2f + 0.02f + DRAWER_H * du / 2f) + (q * Vector3(1f, 0f, 0f)) * (BAR_W * u / 2f - DRAWER_W * du / 2f)
+                        dp.setPose(Pose(c, q))
+                    } else if (st.drawerBeside) {
+                        // beside the picture's real right edge (bent in when curved), a small gap away, swung toward the viewer
+                        val f = facing(); val (half, sag) = edgeOf(st)
+                        val bend = if (sag > 0f) Math.toDegrees((st.width / radiusFor(st) / 2f).toDouble()).toFloat() else 0f
+                        val dq = f * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -(DRAWER_ANGLE * 0.6f + bend))
+                        val hinge = centre(st) + f * Vector3(half + 0.03f * st.width, 0f, sag)
+                        dp.setPose(Pose(hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f), dq))
+                    } else {
+                        val dq = q * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -DRAWER_ANGLE)
+                        val hinge = barCentre + (q * Vector3(1f, 0f, 0f)) * (BAR_W / 2f * u + 0.03f)
+                        val top = BAR_H * u / 2f + DRAWER_H * du * 0.25f
+                        val c = hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f) + (q * Vector3(0f, 1f, 0f)) * (top - DRAWER_H * du / 2f)
+                        dp.setPose(Pose(c, dq))
+                    }
                     dp.setEnabled(true)
                 }
             }
         } catch (t: Throwable) { note("controls: $t") }
+    }
+
+    // VR video: the controls come up just under wherever the viewer is looking, at arm's length, instead of back at the front
+    private var gazeBarHead: Vector3? = null; private var gazeBarFwd = Vector3(0f, 0f, -1f)
+    /** Puts the controls (VR video only) under the current gaze; they stay there until they are shown again. */
+    fun controlsToGaze() {
+        if (!dome) { gazeBarHead = null; return }
+        val p = headPose() ?: return
+        val f = p.forward.toNormalized(); if (f.length < 0.5f) return
+        gazeBarHead = p.translation; gazeBarFwd = Vector3(f.x, f.y.coerceIn(-0.9f, 0.9f), f.z).toNormalized()
     }
 
     /** Notes where the app window is in the room, just before a movie borrows it as the control bar. */
@@ -810,13 +1034,15 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
 
     fun dispose() {
         cancelHold()
+        handleWant = 0f; handleA = 0f; handleTick?.let { ui.removeCallbacks(it) }; handleTick = null; handleCorner = -1
+        try { handle?.setEnabled(false) } catch (t: Throwable) { }
         toastGen++; try { toast?.setEnabled(false) } catch (t: Throwable) { }
         facets.forEach { try { it.dispose() } catch (t: Throwable) { } }
         facets = emptyList()
         try { proxy?.dispose() } catch (t: Throwable) { }; proxy = null
         try { catcher?.dispose() } catch (t: Throwable) { }; catcher = null
         try { root?.dispose() } catch (t: Throwable) { }
-        root = null; builtKind = -1; domeKey = ""
+        root = null; builtKind = -1; domeKey = ""; gazeBarHead = null
         ptrs.clear(); lastDir.clear()
     }
 
@@ -829,6 +1055,11 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         const val BAR_W = 1760; const val BAR_H = 330
         const val DRAWER_W = 620; const val DRAWER_H = 980
         const val DRAWER_ANGLE = 32f
+        const val HANDLE_PX = 256
+        const val GAZE_BAR_W = 1.0f; const val GAZE_BAR_DIST = 1.5f; const val GAZE_BAR_DOWN = 20f
+        const val MIN_W = 0.6f; const val MAX_W = 8f
+        /** How much more than the hand the screen moves when pushed or pulled, per metre it is away. */
+        const val PUSH_GAIN = 0.4f
         const val POP_H = 124
         const val SUB_W = 1800
         const val SUB_H = 420

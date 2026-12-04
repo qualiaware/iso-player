@@ -84,6 +84,13 @@ FN(void, setRenderParams)(JNIEnv*, jobject, jlong h, jint mode, jboolean swap, j
 
 FN(void, setSubDelay)(JNIEnv*, jobject, jlong h, jint ms) { E(h)->player.setSubDelayMs(ms); }
 FN(void, setVolume)(JNIEnv*, jobject, jlong h, jfloat v) { E(h)->player.setVolume(v); }
+FN(void, setAudioDelay)(JNIEnv*, jobject, jlong h, jfloat sec) { E(h)->player.audioDelay_ = (double)sec; }
+// 2 stereo, 8 surround as 7.1 for the system's spatializer; the stream is reopened on the next poll if it changed
+FN(void, setAudioChannels)(JNIEnv*, jobject, jlong h, jint ch) {
+    auto* e = E(h);
+    int c = ch == 8 ? 8 : 2;
+    if (e->player.outCh_.exchange(c) != c) e->audio.restart_ = true;
+}
 FN(void, setCursor)(JNIEnv*, jobject, jlong h, jfloat x, jfloat y, jboolean on) { E(h)->renderer.setCursor(x, y, on); }
 
 FN(jstring, stats)(JNIEnv* env, jobject, jlong h) {

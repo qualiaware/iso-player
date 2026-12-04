@@ -255,44 +255,55 @@ std::shared_ptr<SubPicture> Player::subtitleNow() {
     return (best && !best->rects.empty()) ? best : nullptr;
 }
 
-void Player::pullAudioRaw(float* out, int frames, double latencySec) {
-    memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+void Player::pullAudioRaw(float* out, int frames, double latencySec, int ch) {
+    memset(out, 0, sizeof(float) * (size_t)ch * (size_t)frames);
     std::lock_guard<std::mutex> l(m_);
     if (!playing_ || !clockRun_ || clockSerial_ != serial_) return;
-    double target = clockNow() + latencySec * 90000.0;
+    double target = clockNow() + (latencySec - audioDelay_.load()) * 90000.0;
     int done = 0;
     bool first = true;
     while (done < frames) {
-        while (!ring_.empty() && (ring_.front().serial != serial_ || ring_.front().pos >= ring_.front().s.size() / 2)) {
-            ringFrames_ -= ring_.front().s.size() / 2 - std::min(ring_.front().pos, ring_.front().s.size() / 2);
+        // chunks from before a seek, or mixed for the other channel count (just switched), are dropped
+        while (!ring_.empty() && (ring_.front().serial != serial_ || ring_.front().ch != ch || ring_.front().pos >= ring_.front().s.size() / ring_.front().ch)) {
+            const AudioChunk& d = ring_.front();
+            ringFrames_ -= d.s.size() / d.ch - std::min(d.pos, d.s.size() / d.ch);
             ring_.pop_front();
         }
-        if (ring_.empty()) { st_.audioUnderruns++; break; }
+        if (ring_.empty()) {
+            st_.audioUnderruns++;
+            if (st_.audioUnderruns < 20 || st_.audioUnderruns % 50 == 0) LOGI("audio: ran dry %lld times (%d of %d frames filled)", (long long)st_.audioUnderruns, done, frames);
+            break;
+        }
         AudioChunk& c = ring_.front();
         if (first) {
             first = false;
             double head = c.pts + c.pos * 90000.0 / 48000.0;
             double diff = head - target;              // > 0: audio is ahead of the picture
-            if (diff > 0.06 * 90000) {
+            // Only a big jump (a seek, a stall) is corrected by silence or skipping. The picture follows the sound for
+            // everything smaller: over Bluetooth the output takes sound in 200 ms gulps and its latency figure jitters,
+            // and hard corrections there were heard as a skip every few seconds.
+            if (diff > 0.40 * 90000) {
+                if (++syncFixes_ < 30) LOGI("audio sync: %.0f ms ahead, waiting (latency %.0f ms)", diff / 90.0, latencySec * 1000);
                 int sil = (int)std::min<double>(frames, diff * 48000.0 / 90000.0);
                 done += sil;
                 continue;
-            } else if (diff < -0.06 * 90000) {
+            } else if (diff < -0.40 * 90000) {
+                if (++syncFixes_ < 30) LOGI("audio sync: %.0f ms behind, skipping ahead (latency %.0f ms)", -diff / 90.0, latencySec * 1000);
                 size_t skip = (size_t)(-diff * 48000.0 / 90000.0);
                 while (skip && !ring_.empty()) {
                     AudioChunk& d = ring_.front();
-                    size_t avail = d.s.size() / 2 - d.pos, n = std::min(avail, skip);
+                    size_t avail = d.s.size() / d.ch - d.pos, n = std::min(avail, skip);
                     d.pos += n; skip -= n; ringFrames_ -= n;
-                    if (d.pos >= d.s.size() / 2) ring_.pop_front();
+                    if (d.pos >= d.s.size() / d.ch) ring_.pop_front();
                 }
                 first = false;
                 continue;
             } else {
-                clockBase_ += (int64_t)(diff * 0.02);   // steer the clock gently toward the audio
+                clockBase_ += (int64_t)(diff * 0.05);   // steer the clock toward the audio: the picture follows the sound
             }
         }
-        size_t avail = c.s.size() / 2 - c.pos, n = std::min<size_t>(avail, (size_t)(frames - done));
-        memcpy(out + done * 2, c.s.data() + c.pos * 2, n * 2 * sizeof(float));
+        size_t avail = c.s.size() / ch - c.pos, n = std::min<size_t>(avail, (size_t)(frames - done));
+        memcpy(out + (size_t)done * ch, c.s.data() + c.pos * ch, n * ch * sizeof(float));
         c.pos += n; done += (int)n; ringFrames_ -= n;
     }
     cv_.notify_all();
@@ -688,9 +699,9 @@ void Player::audioLoop() {
     SwrContext* swr = nullptr;
     AVFrame* frame = av_frame_alloc();
     AVPacket* pkt = av_packet_alloc();
-    int swrRate = 0, swrFmt = -1, swrCh = 0;
+    int swrRate = 0, swrFmt = -1, swrCh = 0, swrOut = 0;
     uint32_t mySerial = 0;
-    int myTrack = -2;
+    int myTrack = -2, myCh = 2;
     int64_t nextPts = -1;
     std::vector<uint8_t> inbuf;
 
@@ -704,9 +715,11 @@ void Player::audioLoop() {
     auto output = [&]() -> bool {      // push decoded frames to the ring; false when interrupted
         while (avcodec_receive_frame(ctx, frame) >= 0) {
             if (frame->sample_rate <= 0 || frame->ch_layout.nb_channels <= 0) continue;
-            if (!swr || swrRate != frame->sample_rate || swrFmt != frame->format || swrCh != frame->ch_layout.nb_channels) {
+            const int want = outCh_.load() == 8 ? 8 : 2;
+            if (!swr || swrRate != frame->sample_rate || swrFmt != frame->format || swrCh != frame->ch_layout.nb_channels || swrOut != want) {
                 if (swr) swr_free(&swr);
                 AVChannelLayout outl = AV_CHANNEL_LAYOUT_STEREO;
+                if (want == 8) { AVChannelLayout l71 = AV_CHANNEL_LAYOUT_7POINT1; outl = l71; }     // Android's 7.1 order: L R C LFE BL BR SL SR
                 AVChannelLayout inl;
                 av_channel_layout_copy(&inl, &frame->ch_layout);
                 if (inl.order == AV_CHANNEL_ORDER_UNSPEC) av_channel_layout_default(&inl, frame->ch_layout.nb_channels);
@@ -719,15 +732,16 @@ void Player::audioLoop() {
                     swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, 48000, &inl, (AVSampleFormat)frame->format, frame->sample_rate, 0, nullptr);
                     if (!swr || swr_init(swr) < 0) { if (swr) swr_free(&swr); LOGI("audio: no way to mix %d channels", frame->ch_layout.nb_channels); continue; }
                 }
-                swrRate = frame->sample_rate; swrFmt = frame->format; swrCh = frame->ch_layout.nb_channels;
+                swrRate = frame->sample_rate; swrFmt = frame->format; swrCh = frame->ch_layout.nb_channels; swrOut = want;
             }
             int maxOut = (int)av_rescale_rnd(swr_get_delay(swr, frame->sample_rate) + frame->nb_samples, 48000, frame->sample_rate, AV_ROUND_UP) + 32;
             AudioChunk c;
-            c.s.resize((size_t)maxOut * 2);
+            c.ch = swrOut;
+            c.s.resize((size_t)maxOut * c.ch);
             uint8_t* outp[1] = {(uint8_t*)c.s.data()};
             int n = swr_convert(swr, outp, maxOut, (const uint8_t**)frame->extended_data, frame->nb_samples);
             if (n <= 0) continue;
-            c.s.resize((size_t)n * 2);
+            c.s.resize((size_t)n * c.ch);
             if (frame->pts != AV_NOPTS_VALUE) nextPts = frame->pts;
             if (nextPts < 0) continue;
             c.pts = nextPts; c.serial = mySerial;
@@ -760,7 +774,7 @@ void Player::audioLoop() {
             if (track >= 0 && track < (int)title_.audio.size()) coding = title_.audio[track].coding;
         }
         if (track < 0) continue;
-        if (track != myTrack || !ctx) {
+        if (track != myTrack || !ctx || myCh != outCh_.load()) {
             closeAll();
             myTrack = track;
             AVCodecID id = AV_CODEC_ID_NONE;
@@ -778,7 +792,8 @@ void Player::audioLoop() {
             // TrueHD carries a ready-made stereo presentation next to the 5.1/7.1 one. Asking for it means the decoder
             // only unpacks two channels instead of eight, and no layout is ever too exotic to mix down.
             AVDictionary* opts = nullptr;
-            if (id == AV_CODEC_ID_TRUEHD) av_dict_set(&opts, "downmix", "stereo", 0);
+            if (id == AV_CODEC_ID_TRUEHD && outCh_.load() != 8) av_dict_set(&opts, "downmix", "stereo", 0);
+            myCh = outCh_.load();
             int opened = avcodec_open2(ctx, codec, &opts);
             av_dict_free(&opts);
             if (opened < 0) { avcodec_free_context(&ctx); continue; }

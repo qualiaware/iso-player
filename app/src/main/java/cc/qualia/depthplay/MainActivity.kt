@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.12.4"
+private const val VERSION = "0.13.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -121,6 +121,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var netBusy by mutableStateOf(false)
     private var names by mutableStateOf(mapOf<String, String>())     // library names the person chose; files stay as they are
     private var renaming by mutableStateOf<Item?>(null)
+    private var fileCard by mutableStateOf<Item?>(null)                // a video file's details card
+    // Folders made in the app: their paths ("Kids", "Kids/Pixar"), one set for the library and one for the private shelf,
+    // and which folder each title was put in (overrides where scanning found it; "" is the top of the library).
+    private var userFolders by mutableStateOf(setOf<String>())         // "m:<path>" library, "p:<path>" private shelf
+    private var userDir by mutableStateOf(mapOf<String, String>())
+    private var selFolders by mutableStateOf(setOf<String>())          // folders selected (full paths)
+    private var folderDialog by mutableStateOf<String?>(null)          // "new", "move", "rename"
     // Subtitles shown in their own panel: from files next to the movie, ones added by hand, and text tracks inside video files.
     private data class SubSrc(val label: String, val uri: String? = null, val track: Pair<TrackGroup, Int>? = null)
     private var extSubs by mutableStateOf(listOf<SubSrc>())
@@ -135,6 +142,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var netSources by mutableStateOf(listOf<Net.Source>())
     private var scanDirs by mutableStateOf(mapOf<String, String>())   // file -> folder path, for sources that keep their folders
     private var keepFolders by mutableStateOf(setOf<String>())        // local folders that keep their folder structure
+    private var groupFolders by mutableStateOf(setOf<String>())       // folders and network sources shown as one library folder of every movie inside
     private var libPath by mutableStateOf("")                         // which folder of the library is open
     // the network browser
     private var nvServer by mutableStateOf<Net.Server?>(null)
@@ -167,6 +175,62 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var vidW = 0; private var vidH = 0; private var vidMv = false
     private var fileAudio = listOf<Pair<TrackGroup, Int>>()
     private var screenReady = false
+    // what the player is doing with a file, for the stats
+    private var vidFmt: androidx.media3.common.Format? = null
+    // Dolby Vision profile 5: no decoder here takes it, so the HEVC decoder gives the raw picture and the app's renderer
+    // puts the colours right with each frame's metadata (DvTap + DoviGl)
+    private var vidDv5 = false
+    private var vidPeak = 1000f
+    private var picProblem by mutableStateOf<String?>(null)
+    private var audFmt: androidx.media3.common.Format? = null
+    private var vidDecoder = ""; private var audDecoder = ""
+    private var statTick by mutableStateOf(0)
+    private var surroundOut = false
+    private var renderers: PlayerRenderers? = null
+
+    // ---- sound delay, remembered for each output (Bluetooth headphones lag; the built-in speakers don't)
+    private var audioDelay by mutableStateOf(0f)
+    /** A name for where sound goes now, to remember a delay against. */
+    private fun outputKey(): String = try {
+        (if (android.os.Build.VERSION.SDK_INT >= 33) audio.getAudioDevicesForAttributes(mediaAttrs) else emptyList()).firstOrNull()?.let { "${it.type}:${it.productName}" } ?: "default"
+    } catch (t: Throwable) { "default" }
+    private fun outputName(): String = audioOutput()
+    private fun loadAudioDelay() { audioDelay = store.map("audioDelays")[outputKey()]?.toFloatOrNull() ?: 0f; pushAudioDelay() }
+    private fun changeAudioDelay(v: Float) {
+        audioDelay = (Math.round(v * 100) / 100f).coerceIn(-1f, 1f)
+        val k = outputKey(); val m = store.map("audioDelays")
+        store.putMap("audioDelays", if (audioDelay == 0f) m - k else m + (k to audioDelay.toString()))
+        pushAudioDelay()
+    }
+    private fun pushAudioDelay() {
+        renderers?.audioDelayUs = (audioDelay * 1_000_000).toLong()
+        if (engine != 0L) Native.setAudioDelay(engine, audioDelay)
+    }
+
+    /** 3D sound or a stereo mix, switched while the movie plays: the audio track is reopened so the new mix takes effect. */
+    private fun setSurround(mode: Int) {
+        applySettings(settings.copy(surround = mode))
+        val on = mode == 0 && spatialOk()
+        if (on == surroundOut) { if (mode == 0 && !on) note("3D sound isn't available on this output right now"); return }
+        surroundOut = on
+        if (engine != 0L && exo == null) { Native.setAudioChannels(engine, if (on) 8 else 2); note(if (on) "3D sound" else "Stereo mix"); return }
+        renderers?.surround = on
+        val x = exo ?: return
+        x.trackSelectionParameters = x.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+        lifecycleScope.launch { delay(150); if (exo === x) x.trackSelectionParameters = x.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).build() }
+        note(if (on) "3D sound" else "Stereo mix")
+    }
+    // a seek asked for before the file's index has been read (it sits at the end of the file, slow over the network)
+    private var pendingSeek: Long? = null
+    private var resumeTarget: Long? = null
+    private var wasSeekable = false
+    private var fileStart = 0L
+    // the last perf sample (time, share bytes, share wait, frames shown, frames dropped) and what it worked out for the network
+    private var perf = LongArray(5); private var netLine = ""
+    private var langDone = false
+    // the cutout, kept with each video
+    private var fileKey by mutableStateOf(KeyOpts())
+    private var picking by mutableStateOf(false)
     private val fileMode: Boolean get() = exo != null
     private val playerSkin: Skin get() = skinFor(settings.barStyle)
     private val menuSkin: Skin get() = if (settings.themeMenus) skinFor(settings.barStyle) else Skins[0]
@@ -181,8 +245,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
-        keepFolders = store.set("keepFolders")
+        keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
+        userFolders = store.set("userFolders"); userDir = store.map("userDir")
         hidden = store.set("hidden"); shelf = store.set("private"); privFolders = store.set("privFolders")
         rescan()
         xr = XrScreen(this, this)
@@ -283,9 +348,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (final) { if (following) rememberHud(); persist(); xr.placeControls(controlsShown, drawerOpen) }
     }
 
-    override fun onCursor(u: Float, v: Float, on: Boolean) { if (engine != 0L) Native.setCursor(engine, u, v, on && !locked) }
+    // The system draws its own pointer over the picture, so the app's is only drawn when asked for in Settings.
+    override fun onCursor(u: Float, v: Float, on: Boolean) { if (engine != 0L) Native.setCursor(engine, u, v, on && !locked && settings.appPointer) }
 
-    override fun onUnlocked() { locked = false; controlsShown = true; xr.placeControls(true, drawerOpen) }
+    override fun onUnlocked() { locked = false; controlsShown = true; if (xr.domeMode && settings.vrBarAtGaze) xr.controlsToGaze(); xr.placeControls(true, drawerOpen) }
 
     // ------------------------------------------------------------ disc handling
 
@@ -338,7 +404,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** Looks through the chosen folders (and a few levels of subfolders) for .iso files. */
     private fun rescan() {
-        val list = folders; val priv = privFolders; val keep = keepFolders
+        val list = folders; val priv = privFolders; val keep = keepFolders; val group = groupFolders
         val fromPriv = java.util.Collections.synchronizedSet(HashSet<String>())
         val dirs = java.util.concurrent.ConcurrentHashMap<String, String>()
         lifecycleScope.launch {
@@ -354,7 +420,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 5) walk(id, depth + 1, "$rel/$name") }
                                 else if (name.endsWith(".iso", true) || store.isVideo(name)) {
                                     val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
-                                    out.add(u to name); if (f in priv) fromPriv.add(u); if (f in keep) dirs[u] = rel
+                                    out.add(u to name); if (f in priv) fromPriv.add(u); if (f in keep) dirs[u] = rel else if (f in group) dirs[u] = folderLabel(f)
                                 }
                             }
                         }
@@ -369,7 +435,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (srcs.isNotEmpty()) {
                 netBusy = true
                 val found = withContext(Dispatchers.IO) {
-                    srcs.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } } }
+                    srcs.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } }
+                        .map { t -> if (s.key in group && !s.file) Triple(t.first, t.second, s.leaf) else t } }
                 }
                 scanned = (scanned + found.map { it.first to it.second }).distinctBy { it.first }
                 scanDirs = scanDirs + found.filter { it.third.isNotEmpty() }.associate { it.first to it.third }
@@ -388,10 +455,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val list = (scanned + recents.map { it.uri to it.name }).distinctBy { it.first }
         val tmp = java.io.File(cacheDir, "thumbs").apply { mkdirs() }
         thumbJob = lifecycleScope.launch(Dispatchers.IO) {
+            var checked = store.set("coverDvChecked")
             for ((u, name) in list) {
                 ensureActive()
                 while (playingTitle != null || busy) delay(1000)
                 val out = store.coverFile(u); val none = store.noCover(u)
+                // once per file: a frame cover made before the app could colour Dolby Vision profile 5 is purple and green
+                if ((out.exists() || none.exists()) && !name.endsWith(".iso", true) && u !in checked) {
+                    val dv5 = try { withExtractor(Uri.parse(u)) { DoviThumb.isProfile5(it) } ?: false } catch (t: Throwable) { false }
+                    if (dv5) { out.delete(); none.delete() }
+                    checked = checked + u; store.putSet("coverDvChecked", checked)
+                }
                 if (out.exists() || none.exists()) continue
                 val ok = try { if (name.endsWith(".iso", true)) discCover(Uri.parse(u), out, tmp) else frameCover(Uri.parse(u), name, out) } catch (t: Throwable) { false }
                 if (ok) withContext(Dispatchers.Main) { coverTick++ } else try { none.createNewFile() } catch (e: Exception) { }
@@ -409,7 +483,27 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         } finally { Native.destroy(h) }
     }
 
+    private fun <T> withExtractor(uri: Uri, f: (android.media.MediaExtractor) -> T): T? {
+        val ex = android.media.MediaExtractor()
+        val netFd = if (Net.isNet(uri)) Net.openFd(this, uri) else null
+        try {
+            if (netFd != null) ex.setDataSource(netFd.fileDescriptor) else ex.setDataSource(this, uri, null)
+            return f(ex)
+        } catch (t: Throwable) { return null } finally { ex.release(); try { netFd?.close() } catch (e: Exception) { } }
+    }
+
     private fun frameCover(uri: Uri, name: String, out: java.io.File): Boolean {
+        // Dolby Vision profile 5: decoded and coloured by the app (the system's frame grabber shows it purple and green)
+        withExtractor(uri) { ex ->
+            if (!DoviThumb.isProfile5(ex)) null else {
+                val f = (0 until ex.trackCount).map { ex.getTrackFormat(it) }.first { it.getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+                val dur = try { f.getLong(android.media.MediaFormat.KEY_DURATION) } catch (e: Exception) { 0L }
+                val b = DoviThumb.frame(ex, (dur * (0.15 + Math.random() * 0.45)).toLong(), 640)
+                b?.let { bmp -> out.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, it) } }
+                android.util.Log.i("isoplayer", "cover: $name Dolby Vision profile 5 frame " + (if (b != null) "made" else "failed"))
+                b != null
+            }
+        }?.let { return it }
         val r = android.media.MediaMetadataRetriever()
         try {
             val netFd = if (Net.isNet(uri)) Net.openFd(this, uri) else null
@@ -458,7 +552,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         rescan()
     }
 
-    private fun toggleKeep(f: String) { keepFolders = if (f in keepFolders) keepFolders - f else keepFolders + f; store.putSet("keepFolders", keepFolders); rescan() }
+    private fun toggleKeep(f: String) {
+        keepFolders = if (f in keepFolders) keepFolders - f else keepFolders + f; store.putSet("keepFolders", keepFolders)
+        if (f in keepFolders && f in groupFolders) { groupFolders = groupFolders - f; store.putSet("groupFolders", groupFolders) }
+        rescan()
+    }
+    /** Keep main folder only: everything found anywhere inside shows together in one library folder, named after it. */
+    private fun toggleGroup(key: String) {
+        groupFolders = if (key in groupFolders) groupFolders - key else groupFolders + key; store.putSet("groupFolders", groupFolders)
+        if (key in groupFolders && key in keepFolders) { keepFolders = keepFolders - key; store.putSet("keepFolders", keepFolders) }
+        rescan()
+    }
+    /** The same switches for a network folder: its own keep flag, and grouping by its key. */
+    private fun setNetFolders(src: Net.Source, keep: Boolean, group: Boolean) {
+        Net.putSource(this, src.copy(keep = keep)); netChanged()
+        groupFolders = if (group) groupFolders + src.key else groupFolders - src.key; store.putSet("groupFolders", groupFolders)
+        rescan()
+    }
 
     // ---- the network browser: computers, then their shared folders, then folders and files inside
 
@@ -500,9 +610,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun items(): List<Item> {
         val byUri = recents.associateBy { it.uri }; val byName = recents.associateBy { it.name }
-        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
+        val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], userDir[u] ?: scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
-        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it, "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
+        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
         val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 }
         return when (settings.sortBy) {
             1 -> vis.sortedBy { it.title.lowercase() }
@@ -511,9 +621,87 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
-    private fun endSelect() { selecting = false; selected = emptySet() }
+    private fun endSelect() { selecting = false; selected = emptySet(); selFolders = emptySet() }
+
+    // ---- folders made in the app (they only exist in the library: nothing on disk or the network changes)
+
+    private val shelfTag: String get() = if (privateView) "p:" else "m:"
+    private fun userPaths(priv: Boolean = privateView): Set<String> = userFolders.filter { it.startsWith(if (priv) "p:" else "m:") }.map { it.drop(2) }.toSet()
+    private fun under(dir: String, path: String) = dir == path || dir.startsWith("$path/")
+    private fun saveFolders() { store.putSet("userFolders", userFolders); store.putMap("userDir", userDir) }
+
+    /** A new folder here, with the selected titles put in it. */
+    private fun newFolder(name: String) {
+        val clean = name.trim().replace('/', '-').ifBlank { return }
+        val path = if (libPath.isEmpty()) clean else "$libPath/$clean"
+        userFolders = userFolders + (shelfTag + path)
+        userDir = userDir + selected.associateWith { path }
+        moveFoldersInto(path)
+        saveFolders(); endSelect()
+    }
+
+    /** The selected titles (and folders) go into [path] ("" is the top of the library). */
+    private fun moveTo(path: String) {
+        userDir = userDir + selected.associateWith { path }
+        moveFoldersInto(path)
+        saveFolders(); endSelect()
+    }
+
+    /** Selected folders move inside [dest], with everything in them. */
+    private fun moveFoldersInto(dest: String) {
+        val all = items()
+        for (f in selFolders) {
+            if (under(dest, f)) continue                      // not into itself
+            val leaf = f.substringAfterLast('/')
+            val to = if (dest.isEmpty()) leaf else "$dest/$leaf"
+            if (to == f) continue
+            all.filter { under(it.dir, f) }.forEach { userDir = userDir + (it.uri to to + it.dir.removePrefix(f)) }
+            userFolders = userFolders.map { e -> val p = e.drop(2); if (e.startsWith(shelfTag) && under(p, f)) shelfTag + to + p.removePrefix(f) else e }.toSet() + (shelfTag + to)
+        }
+    }
+
+    /** Renames the one selected folder (its titles go with it). */
+    private fun renameFolder(f: String, name: String) {
+        val clean = name.trim().replace('/', '-').ifBlank { return }
+        val to = (f.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }) + clean
+        if (to == f) { endSelect(); return }
+        items().filter { under(it.dir, f) }.forEach { userDir = userDir + (it.uri to to + it.dir.removePrefix(f)) }
+        userFolders = userFolders.map { e -> val p = e.drop(2); if (e.startsWith(shelfTag) && under(p, f)) shelfTag + to + p.removePrefix(f) else e }.toSet() + (shelfTag + to)
+        if (under(libPath, f)) libPath = to + libPath.removePrefix(f)
+        saveFolders(); endSelect()
+    }
+
+    /** Takes the selected folders away: what was in them moves up one level. Nothing on disk is touched. */
+    private fun removeFolders() {
+        val all = items()
+        for (f in selFolders) {
+            val parent = f.substringBeforeLast('/', "")
+            all.filter { under(it.dir, f) }.forEach { userDir = userDir + (it.uri to parent) }
+            userFolders = userFolders.filterNot { e -> e.startsWith(shelfTag) && under(e.drop(2), f) }.toSet()
+        }
+        saveFolders(); endSelect()
+    }
+
+    /** Selected folders go between the library and the private shelf, with everything in them. */
+    private fun shelveFolders() {
+        val all = items(); val to = if (privateView) "m:" else "p:"
+        for (f in selFolders) {
+            val uris = all.filter { under(it.dir, f) }.map { it.uri }
+            // titles keep their folder on the other side
+            all.filter { under(it.dir, f) }.forEach { userDir = userDir + (it.uri to it.dir) }
+            shelf = if (privateView) shelf - uris.toSet() else shelf + uris
+            userFolders = userFolders.map { e -> if (e.startsWith(shelfTag) && under(e.drop(2), f)) to + e.drop(2) else e }.toSet() + (to + f)
+        }
+        store.putSet("private", shelf); saveFolders()
+    }
     private fun removeSelected() { hidden = hidden + selected; store.putSet("hidden", hidden); endSelect() }
-    private fun shelveSelected() { shelf = if (privateView) shelf - selected else shelf + selected; store.putSet("private", shelf); endSelect() }
+    private fun shelveSelected() {
+        if (selFolders.isNotEmpty()) shelveFolders()
+        // titles moved on their own go to the top of the other side, unless their folder is there too
+        val mine = userPaths(!privateView)
+        userDir = userDir + selected.filter { u -> (userDir[u] ?: scanDirs[u] ?: "").let { d -> d.isNotEmpty() && d !in mine && scanDirs[u] == null } }.associateWith { "" }
+        shelf = if (privateView) shelf - selected else shelf + selected; store.putSet("private", shelf); saveFolders(); endSelect()
+    }
 
     // ------------------------------------------------------------ video files
 
@@ -528,6 +716,69 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     private val layoutNames = listOf("Auto", "2D", "SBS", "Half SBS", "Over-under", "Half OU", "MV-HEVC", "VR180 SBS", "VR180 OU", "Anaglyph")
+
+    // ---- the cutout (chroma key), kept with each video
+
+    private fun setKey(k: KeyOpts) {
+        fileKey = k
+        val u = discUri?.toString() ?: return
+        val all = store.map("keyOpts")
+        store.putMap("keyOpts", if (k.mode == 0) all - u else all + (u to k.save()))
+        applyFileLayout(); gl?.let { pushKey(it) }
+    }
+
+    /** Auto: the renderer looks round the picture's edges for the backdrop colour (green, blue or anything strongly coloured). */
+    private fun autoKey() {
+        setKey(fileKey.copy(mode = 4))                                  // starts the app's renderer, which does the looking
+        lifecycleScope.launch {
+            var g = gl; var waited = 0
+            while ((g == null || g.frames < 2) && waited < 40) { delay(100); waited++; g = gl }
+            if (g == null) { note("Couldn't read the picture here"); return@launch }
+            g.detectKey { c ->
+                if (c == null) { note("No backdrop colour found round the edges: pick it from the picture"); setKey(fileKey.copy(mode = 1)) }
+                else { setKey(fileKey.copy(mode = 4, rgb = c.toList())); note("Cutout colour found") }
+            }
+        }
+    }
+
+    /** Pick the cutout colour: the next tap on the picture reads the colour there. */
+    private fun startPick() {
+        if (fileKey.mode == 0) setKey(fileKey.copy(mode = 3))          // the app's renderer has to be running to read the picture
+        picking = true; note("Tap the backdrop in the picture")
+        xr.onPickTap = { u, v ->
+            if (!picking) false else {
+                picking = false
+                val g = gl
+                if (g == null) note("Couldn't read the picture here") else g.pick(u, v) { c -> setKey(fileKey.copy(mode = 3, rgb = c.toList())); note("Cutout colour picked") }
+                true
+            }
+        }
+    }
+
+    /** The cutout settings to the app's renderer: backdrop colour, how much counts as backdrop, edge softness. */
+    private fun pushKey(g: FileGl) {
+        val k = fileKey
+        g.keyOn = k.mode != 0
+        g.keyRgb = k.colour.toFloatArray()
+        g.keyTol = k.tol; g.keySoft = k.soft
+        g.redraw()
+    }
+
+    /**
+     * The default audio and subtitle languages from Settings, once per file when its tracks are first known: the first
+     * audio track in that language, and the first subtitle track (in the file, or a subtitle file whose name says so).
+     */
+    private fun applyDefaultLanguages() {
+        val wantA = Lang.wanted(settings.prefAudio); val wantS = Lang.wanted(settings.prefSub)
+        if (wantA.isNotEmpty()) fileAudio.indexOfFirst { (g, i) -> Lang.key(g.getFormat(i).language) == wantA }.takeIf { it >= 0 && it != audioIdx }?.let { pbAudio(it) }
+        if (wantS.isNotEmpty() && extIdx < 0) {
+            val i = extSubs.indexOfFirst { src ->
+                src.track?.let { (g, k) -> Lang.key(g.getFormat(k).language) == wantS }
+                    ?: src.uri?.let { u -> Regex("[._ -]([a-z]{2,3})(?:[._ -](?:forced|sdh|cc))?\\.[a-z0-9]+$").find(Uri.decode(u).lowercase())?.groupValues?.get(1)?.let { Lang.key(it) == wantS } } ?: false
+            }
+            if (i >= 0) pickSub(i)
+        }
+    }
 
     /** Works out how the two eyes are packed: your override first, then the file itself, then hints in the name, then the frame shape. */
     private fun saveFileOpts() {
@@ -572,11 +823,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             6 -> if (fileSwap != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
+        xr.appPicture = vidW > 0 && l != 6 && ((fileKey.mode != 0) || settings.fileRenderer == 2)
         xr.setFormat(mode, asp, false, dome, settings.domeFov, settings.fisheye)
         val custom = xr.customShape(settings)
         // The app's own renderer steps in where the system can't do the job: anaglyph, swapped eyes, and packed 3D on a
         // curved sheet or custom dome (the system shows those with the eyes the wrong way round).
-        val app = vidW > 0 && l != 6 && when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || fileSwap)) }
+        // a cutout needs the app's own renderer too: it's the one that can turn the backdrop black (clear on the glasses)
+        val keying = fileKey.mode != 0 && l != 6
+        xr.cutout = keying
+        xr.appPicture = vidW > 0 && l != 6 && (keying || settings.fileRenderer == 2)
+        val app = vidW > 0 && l != 6 && (keying || vidDv5 || when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || fileSwap)) })
         var px: androidx.xr.runtime.math.IntSize2d? = null
         if (app) {
             val g = gl ?: FileGl().takeIf { it.start() }?.also { gl = it }
@@ -584,6 +840,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val two = packed || l == 9
                 val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
                 g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
+                pushKey(g)
+                g.dv = if (vidDv5 && l != 9) 1 else 0
+                g.peakNits = vidPeak
+                if (g.dv != 0 && g.dvProblem.isNotEmpty()) picProblem = "Dolby Vision colours can't be shown here (${g.dvProblem}): the picture will look purple and green."
                 g.twoEyes = two; g.swap = two && (fileSwap != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = anaShader(); g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
                 mode = if (two) SurfaceEntity.StereoMode.SIDE_BY_SIDE else SurfaceEntity.StereoMode.MONO
                 px = androidx.xr.runtime.math.IntSize2d(if (two) ew * 2 else ew, eh)
@@ -608,11 +868,24 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
         if (playingTitle == null) xr.rememberHome()
-        val p = ExoPlayer.Builder(this, PlayerRenderers(this)).apply {
-            if (Net.isNet(uri)) setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(Net.Factory()))
+        // opening a file that was removed from the library puts it back
+        if (uri.toString() in hidden) { hidden = hidden - uri.toString(); store.putSet("hidden", hidden) }
+        // surround tracks to the system's spatializer (3D sound) when it's on and takes 5.1 on the current output
+        surroundOut = settings.surround == 0 && spatialOk()
+        val rf = PlayerRenderers(this, surroundOut); renderers = rf
+        loadAudioDelay()
+        val p = ExoPlayer.Builder(this, rf).apply {
+            if (Net.isNet(uri)) {
+                setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(Net.Factory()))
+                // a bigger buffer (in bytes) for a share: the default 144 MB is under 5 s of an 8K VR180 file at 240 Mb/s,
+                // too little to ride out a Wi-Fi dip. Fits in the large heap the manifest asks for.
+                setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder().setTargetBufferBytes(256 shl 20).build())
+            }
         }.build()
         exo = p; discUri = uri; fileName = name; discName = name
         fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
+        vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(5); netLine = ""
+        fileKey = KeyOpts.load(store.map("keyOpts")[uri.toString()]); picking = false; xr.onPickTap = null
         // the 3D layout and eye order picked for this file last time
         store.map("fileOpts")[uri.toString()]?.split(',').let { o -> fileLayout = o?.getOrNull(0)?.toIntOrNull() ?: 0; fileSwap = o?.getOrNull(1) == "1" }
         p.addListener(object : Player.Listener {
@@ -627,6 +900,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     for (i in 0 until g.length) {
                         val f = g.getTrackFormat(i)
                         if (g.type == C.TRACK_TYPE_VIDEO && ((f.sampleMimeType ?: "") + (f.codecs ?: "")).contains("mv-hevc", true)) vidMv = true
+                        if (g.type == C.TRACK_TYPE_VIDEO && g.isTrackSelected(i)) {
+                            vidDv5 = f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION && Regex("dv[h][e1]\\.0?5\\b").containsMatchIn(f.codecs ?: "")
+                            if (vidDv5 != DvTap.active) DvTap.reset(vidDv5)
+                            vidPeak = hdrPeak(f)
+                            // profile 5 goes to the app's renderer from its first frame (the size would otherwise only come with that frame)
+                            if (vidDv5 && vidW == 0 && f.width > 0) { vidW = (f.width * f.pixelWidthHeightRatio).toInt(); vidH = f.height }
+                        }
                         if (g.type == C.TRACK_TYPE_AUDIO) {
                             au.add(g.mediaTrackGroup to i)
                             names.add(Track(f.language ?: "", (f.sampleMimeType ?: "").substringAfter('/').uppercase() + (if (g.isTrackSupported(i)) "" else " (can't decode)"), if (f.channelCount > 0) "${f.channelCount}ch" else ""))
@@ -646,6 +926,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 extIdx = if (current == null) -1 else extSubs.indexOfFirst { it == current || (it.uri != null && it.uri == current.uri) }
                 playingTitle = playingTitle?.copy(audio = names)
                 applyFileLayout()
+                if (!langDone && tracks.groups.isNotEmpty()) { langDone = true; applyDefaultLanguages() }
             }
             override fun onCues(cues: androidx.media3.common.text.CueGroup) {
                 if (exo !== p || extSubs.getOrNull(extIdx)?.track == null) return
@@ -656,25 +937,63 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (state == Player.STATE_READY && p.duration > 0 && playingTitle?.durationMs != p.duration) playingTitle = playingTitle?.copy(durationMs = p.duration)
                 if (state == Player.STATE_ENDED) { store.remember(Store.Recent(uri.toString(), name, 0, 0, 0, -1)); recents = store.recents(); stopPlayback() }
             }
-            override fun onPlayerError(e: PlaybackException) { if (exo === p) { stopPlayback(); message = "Couldn't play $name (${e.errorCodeName})." } }
+            override fun onPlayerError(e: PlaybackException) {
+                android.util.Log.e("isoplayer", "playback error in $name: ${e.errorCodeName}", e)
+                if (exo === p) { stopPlayback(); message = "Couldn't play $name (${e.errorCodeName}${e.cause?.let { c -> ": " + (c.message ?: c.javaClass.simpleName).take(120) } ?: ""})." }
+            }
+            override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+                if (exo === p && (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)) android.util.Log.i("isoplayer", "position: ${old.positionMs} -> ${new.positionMs} ms (reason $reason)")
+            }
         })
+        p.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onVideoDecoderInitialized(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) { if (exo === p) vidDecoder = decoderName }
+            override fun onAudioDecoderInitialized(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) { if (exo === p) audDecoder = decoderName }
+            override fun onVideoInputFormatChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, format: androidx.media3.common.Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) { if (exo === p) vidFmt = format }
+            override fun onAudioInputFormatChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, format: androidx.media3.common.Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) { if (exo === p) audFmt = format }
+        })
+        p.setVideoFrameMetadataListener(DvTap.frameListener)
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         extSubs = emptyList(); fileFps = 23.976
         p.setMediaItem(MediaItem.fromUri(uri)); p.prepare()
         loadExtSubs(uri, name)
         val start = if (settings.alwaysResume) r?.positionMs ?: 0 else 0
         if (start > 0) p.seekTo(start)
+        // Over the network a file's seek index can arrive seconds later, and a seek made before then restarts the file from
+        // the top. So the resume point is kept, and checked again once the file can seek.
+        resumeTarget = start.takeIf { it > 0 }
         playingTitle = Title(0, 0, 0, true, emptyList(), emptyList(), emptyList())
         positionMs = start; controlsShown = true; drawerOpen = false; locked = false; following = false; audioIdx = 0; subIdx = -1
         xr.setFormat(SurfaceEntity.StereoMode.MONO, 16f / 9f, false)
         xr.enterFullSpace()
         lifecycleScope.launch {
             var waited = 0
-            while (!xr.canShow3D() && waited < 40) { delay(100); waited++ }
+            while (!xr.canShow3D() && waited < 100) { delay(100); waited++ }
             if (exo !== p) return@launch
+            val early = !xr.canShow3D()
             try { xr.recenter(); screenReady = true; pushRender(); applyFileLayout() } catch (e: Throwable) { message = "Could not create the 3D screen: ${e.message}" }
+            android.util.Log.i("isoplayer", "file start: 3D space ready after ${waited * 100} ms" + (if (early) " (not yet, went ahead)" else "") + ", placed by " + (if (xr.placedByHead) "head tracking" else "a guess"))
             p.play(); isPlaying = true
+            // After a long time away the 3D space and head tracking can take a while to come up, and a screen made before
+            // then can stay invisible. Once both are there, place and build it again.
+            if (early || !xr.placedByHead) {
+                var t = 0
+                while (exo === p && t < 150 && !(xr.canShow3D() && xr.headReady())) { delay(100); t++ }
+                if (exo === p && xr.canShow3D()) {
+                    android.util.Log.i("isoplayer", "file start: rebuilding the screen now the 3D space and head tracking are up (${t * 100} ms later)")
+                    rebuildScreen()
+                }
+            }
         }
+    }
+
+    /** Throws the screen away and builds it again where the viewer is now (what changing the lens width used to fix by accident). */
+    private fun rebuildScreen() {
+        val x = exo ?: return
+        xr.recenter()
+        x.clearVideoSurface(); gl?.setOutput(null)
+        xr.dispose()
+        applyFileLayout()
+        xr.placeControls(controlsShown, drawerOpen)
     }
 
     private fun closeDisc() {
@@ -735,10 +1054,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         if (playingTitle == null) xr.rememberHome()
         xr.setFormat(SurfaceEntity.StereoMode.SIDE_BY_SIDE, 16f / 9f, true)
-        audioIdx = if (t.audio.isEmpty()) -1 else audio.coerceIn(0, t.audio.size - 1)
-        subIdx = if (sub in t.subs.indices) sub else -1
+        // the default languages from Settings, unless a choice was saved for this disc
+        val wantA = Lang.wanted(settings.prefAudio); val wantS = Lang.wanted(settings.prefSub)
+        val a = if (audio == 0 && wantA.isNotEmpty()) t.audio.indexOfFirst { Lang.key(it.lang) == wantA }.takeIf { it >= 0 } ?: audio else audio
+        val sb = if (sub == -1 && wantS.isNotEmpty()) t.subs.indexOfFirst { Lang.key(it.lang) == wantS }.takeIf { it >= 0 } ?: sub else sub
+        audioIdx = if (t.audio.isEmpty()) -1 else a.coerceIn(0, t.audio.size - 1)
+        subIdx = if (sb in t.subs.indices) sb else -1
         escalated = false
         Native.setDecoderThreads(engine, if (settings.decoder == 2) -1 else 0)
+        // surround discs to the spatializer (3D sound) when it's on and takes surround on this output
+        surroundOut = settings.surround == 0 && spatialOk()
+        Native.setAudioChannels(engine, if (surroundOut) 8 else 2)
+        loadAudioDelay()
         pushRender()
         if (!Native.selectTitle(engine, t.index, audioIdx, subIdx, startMs.coerceIn(0, (t.durationMs - 5000).coerceAtLeast(0)))) {
             message = "Could not start that title."; return
@@ -778,6 +1105,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         saveResume()
         exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
         gl?.release(); gl = null; fileApp = false; domeMoved = false
+        xr.cutout = false; xr.onPickTap = null; picking = false; pendingSeek = null
         if (engine != 0L) { Native.setPlaying(engine, false); Native.setSurfaces(engine, null) }
         xr.dispose()
         xr.restoreWindow()
@@ -818,6 +1146,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun toggleControls() {
         if (playingTitle == null) return
         controlsShown = !controlsShown
+        if (controlsShown && xr.domeMode && settings.vrBarAtGaze) xr.controlsToGaze()
         xr.placeControls(controlsShown, drawerOpen)
     }
 
@@ -886,8 +1215,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun seekTo(ms: Long) {
         val t = playingTitle ?: return
-        exo?.let { if (!it.isCurrentMediaItemSeekable) { note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one."); return } }
         val target = ms.coerceIn(0, (t.durationMs - 2000).coerceAtLeast(0))
+        exo?.let { android.util.Log.i("isoplayer", "seek: to $target ms from ${it.currentPosition}, seekable=${it.isCurrentMediaItemSeekable}, duration ${it.duration}") }
+        resumeTarget = null
+        exo?.let {
+            if (!it.isCurrentMediaItemSeekable) {
+                // A file's seek index is usually at its very end, so over the network it can take a few seconds to arrive.
+                // Until then the seek waits and happens as soon as it can.
+                if (System.currentTimeMillis() - fileStart < 45_000) { pendingSeek = target; positionMs = target; note("Reading the file's seek index…") }
+                else note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one.")
+                return
+            }
+        }
         pbSeek(target); positionMs = target
     }
 
@@ -904,7 +1243,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     val x = exo
                     domeMoved = xr.domeMode && xr.domeMoved
                     readVolume()
-                    if (x != null) { positionMs = x.currentPosition; if (settings.showStats) { stats = "{}"; diag = xr.diagnostics() }; if (++tick % 40 == 0) saveResume(); continue }
+                    if (x != null) {
+                        val ps = pendingSeek
+                        val canSeek = x.isCurrentMediaItemSeekable
+                        if (canSeek != wasSeekable) { wasSeekable = canSeek; android.util.Log.i("isoplayer", "seek index: seekable=$canSeek after ${System.currentTimeMillis() - fileStart} ms, at ${x.currentPosition} ms of ${x.duration}") }
+                        resumeTarget?.let { rt -> if (canSeek) { resumeTarget = null; if (kotlin.math.abs(x.currentPosition - rt) > 15_000 && pendingSeek == null) { android.util.Log.i("isoplayer", "resume: was at ${x.currentPosition} ms, going back to $rt"); x.seekTo(rt) } } }
+                        if (ps != null && canSeek) { pendingSeek = null; android.util.Log.i("isoplayer", "seek: held seek to $ps ms done"); x.seekTo(ps); barNote = null }
+                        else if (ps != null && System.currentTimeMillis() - fileStart > 45_000) { pendingSeek = null; note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one.") }
+                        positionMs = pendingSeek ?: x.currentPosition
+                        if (settings.showStats) { stats = "{}"; diag = xr.diagnostics(); statTick++ }
+                        if (tick % 20 == 0) perfSample(x)
+                        if (++tick % 40 == 0) saveResume(); continue
+                    }
                     if (engine == 0L) break
                     positionMs = Native.position(engine)
                     if (Native.ended(engine)) { store.remember(Store.Recent(discUri.toString(), fileName.ifBlank { discName }, t.index, 0, audioIdx, subIdx)); recents = store.recents(); stopPlayback(); break }
@@ -938,6 +1288,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
                             renaming?.let { RenameForm(it) }
+                            fileCard?.let { FileCard(it) }
+                            folderDialog?.let { FolderDialog(it) }
                         }
                     }
                 }
@@ -1025,9 +1377,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val subs = every.filter { it.dir.isNotEmpty() && (here.isEmpty() || it.dir == here || it.dir.startsWith("$here/")) && it.dir != here }
             .groupBy { (if (here.isEmpty()) it.dir else it.dir.removePrefix("$here/")).substringBefore('/') }
             .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+        // folders made in the app show even while they're empty
+        userPaths().filter { (here.isEmpty() && it.isNotEmpty()) || it.startsWith("$here/") }.map { (if (here.isEmpty()) it else it.removePrefix("$here/")).substringBefore('/') }
+            .forEach { if (it !in subs) subs[it] = emptyList() }
         val all = every.filter { it.dir == here }
         fun play(it: Item) = openUri(Uri.parse(it.uri), it.recent, true)
-        fun details(it: Item) = openUri(Uri.parse(it.uri), it.recent, false)
+        fun details(it: Item) { if (it.name.endsWith(".iso", true)) openUri(Uri.parse(it.uri), it.recent, false) else fileCard = it }
         fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
             Header {
@@ -1046,10 +1401,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (libPath.isNotEmpty()) Text(libPath.replace("/", "  ›  "), Modifier.padding(top = 12.dp), fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(14.dp))
             if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${selected.size} selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
-                Pill("Remove from library") { removeSelected() }
-                Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
-                if (selected.size == 1) Pill("Rename") { renaming = all.firstOrNull { it.uri in selected } }
+                val n = selected.size + selFolders.size
+                Text("$n selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
+                Pill("New folder") { folderDialog = "new" }
+                if (n > 0) Pill("Move to folder") { folderDialog = "move" }
+                if (selected.isNotEmpty()) Pill("Remove from library") { removeSelected() }
+                if (n > 0) Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
+                if (selected.size == 1 && selFolders.isEmpty()) Pill("Rename") { renaming = all.firstOrNull { it.uri in selected } }
+                if (selFolders.size == 1 && selected.isEmpty()) Pill("Rename") { folderDialog = "rename" }
+                if (selFolders.isNotEmpty() && selected.isEmpty() && selFolders.all { it in userPaths() }) Pill("Remove folder") { removeFolders() }
                 Pill("Select all") { selected = all.map { it.uri }.toSet() }
                 Pill("Cancel") { endSelect() }
             } else Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1074,12 +1434,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             }
             val open = { name: String -> libPath = if (here.isEmpty()) name else "$here/$name"; endSelect() }
+            fun pathOf(name: String) = if (here.isEmpty()) name else "$here/$name"
+            fun tapFolder(name: String) { if (selecting) { val f = pathOf(name); selFolders = if (f in selFolders) selFolders - f else selFolders + f } else open(name) }
+            fun holdFolder(name: String) { selecting = true; selFolders = selFolders + pathOf(name) }
             if (subs.isNotEmpty()) {
                 if (settings.gallery) subs.entries.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { (name, l) ->
-                            Column(Modifier.weight(1f).clickable { open(name) }) {
-                                FolderTile(name, l.size, Modifier.fillMaxWidth())
+                            Column(Modifier.weight(1f).combinedClickable(onClick = { tapFolder(name) }, onLongClick = { holdFolder(name) })) {
+                                Box {
+                                    FolderTile(name, l.size, Modifier.fillMaxWidth())
+                                    if (pathOf(name) in selFolders) Box(Modifier.matchParentSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
+                                }
                                 Spacer(Modifier.height(6.dp)); Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                                 Text("Folder", color = dim, fontSize = 12.sp)
                             }
@@ -1087,7 +1453,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 } else subs.forEach { (name, l) ->
-                    Row(Modifier.fillMaxWidth().clickable { open(name) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().background(if (pathOf(name) in selFolders) skin.fill.copy(alpha = 0.22f) else Color.Transparent).combinedClickable(onClick = { tapFolder(name) }, onLongClick = { holdFolder(name) }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         FolderTile(name, l.size, Modifier.width(112.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("Folder · ${l.size}", color = dim, fontSize = 13.sp) }
@@ -1210,6 +1576,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val found = findSubs(uri, name)
             if (discUri != uri) return@launch
             extSubs = extSubs.filter { it.track != null } + found
+            if (langDone && extIdx < 0) applyDefaultLanguages()     // subtitle files found after the tracks were known
         }
     }
 
@@ -1256,6 +1623,22 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** Sound delay against the picture, for wireless headphones; kept for the output in use. */
+    @Composable
+    private fun AudioDelayRow() {
+        // name and value on one line, the buttons on their own line under it (all on one line was too squeezed for the panel)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Sound delay", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
+            Text("%+.2f s".format(audioDelay), fontSize = 13.sp, color = dim)
+            Text("↺", Modifier.padding(start = 8.dp).clickable(enabled = audioDelay != 0f) { changeAudioDelay(0f) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (audioDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Pill("−0.05") { changeAudioDelay(audioDelay - 0.05f) }; Pill("−0.01") { changeAudioDelay(audioDelay - 0.01f) }
+            Pill("+0.01") { changeAudioDelay(audioDelay + 0.01f) }; Pill("+0.05") { changeAudioDelay(audioDelay + 0.05f) }
+        }
+        Text("+ plays the sound later, − earlier. Kept for ${outputName()}.", fontSize = 12.sp, color = dim)
+    }
+
     /** Depth, size, position and timing for subtitles; the same settings drive disc subtitles and the subtitle panel. */
     @Composable
     private fun SubsControls(s: Settings) {
@@ -1274,6 +1657,87 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Text("↺", Modifier.clickable(enabled = s.subDelay != 0f) { applySettings(s.copy(subDelay = 0f)) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.subDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
             }
         }
+    }
+
+    /** New folder, Move to folder, or renaming a folder. */
+    @Composable
+    private fun FolderDialog(kind: String) {
+        fun close() { folderDialog = null }
+        if (kind == "move") {
+            // every folder on this side: the ones made here, and the ones scanning found
+            val here = (userPaths() + items().map { it.dir }.filter { it.isNotEmpty() }.flatMap { d -> d.split('/').indices.map { i -> d.split('/').take(i + 1).joinToString("/") } })
+                .filter { f -> selFolders.none { under(f, it) } }.toSortedSet(String.CASE_INSENSITIVE_ORDER)
+            AlertDialog(onDismissRequest = { close() },
+                title = { Text("Move to folder") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text("Top of the " + (if (privateView) "private shelf" else "library"), Modifier.fillMaxWidth().clickable { close(); moveTo("") }.padding(vertical = 10.dp), color = skin.fill)
+                        here.forEach { f -> Text(f.replace("/", "  ›  "), Modifier.fillMaxWidth().clickable { close(); moveTo(f) }.padding(vertical = 10.dp)) }
+                        if (here.isEmpty()) Text("No folders yet. Use New folder.", color = dim, fontSize = 13.sp)
+                    }
+                },
+                confirmButton = { }, dismissButton = { TextButton(onClick = { close() }) { Text("Cancel") } })
+            return
+        }
+        val renaming = kind == "rename"
+        val old = selFolders.firstOrNull() ?: ""
+        var t by remember(kind) { mutableStateOf(if (renaming) old.substringAfterLast('/') else "") }
+        AlertDialog(onDismissRequest = { close() },
+            title = { Text(if (renaming) "Rename folder" else "New folder") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(t, { t = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
+                    Text(if (renaming) "Only changes the library. Folders on disk or the network are left alone."
+                        else "A folder in the " + (if (privateView) "private shelf" else "library") + (if (libPath.isNotEmpty()) " (inside ${libPath.substringAfterLast('/')})" else "") +
+                            (if (selected.size + selFolders.size > 0) ", with what you selected in it" else "") + ". Only the library changes; your files stay where they are.", color = dim, fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { close(); if (renaming) renameFolder(old, t) else newFolder(t) }) { Text(if (renaming) "Rename" else "Make folder") } },
+            dismissButton = { TextButton(onClick = { close() }) { Text("Cancel") } })
+    }
+
+    /** What's inside a video file, read from its headers, with Resume and Play. */
+    @Composable
+    private fun FileCard(it: Item) {
+        val pos = it.recent?.positionMs ?: 0L
+        val uri = Uri.parse(it.uri)
+        val net = Net.isNet(uri)
+        var info by remember(it.uri) { mutableStateOf<MediaInfo?>(null) }
+        var reading by remember(it.uri) { mutableStateOf(true) }
+        LaunchedEffect(it.uri) {
+            info = withContext(Dispatchers.IO) { try { openFd(uri)?.let { fd -> MediaInfo.read(fd) } } catch (e: Exception) { null } }
+            reading = false
+        }
+        fun play(from: Long) { fileCard = null; openUri(uri, it.recent?.copy(positionMs = from) ?: if (from == 0L) null else it.recent, true) }
+        AlertDialog(onDismissRequest = { fileCard = null },
+            title = { Text(it.title) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    @Composable fun Line(label: String, value: String?) {
+                        if (value.isNullOrBlank()) return
+                        Row { Text(label, Modifier.width(110.dp), color = dim, fontSize = 14.sp); Text(value, fontSize = 14.sp) }
+                    }
+                    val m = info
+                    Line("Length", m?.durationMs?.takeIf { d -> d > 0 }?.let { d -> fmtTime(d) })
+                    if (pos > 0) Line("Stopped at", fmtTime(pos))
+                    Line("Video", m?.video)
+                    Line("HDR", m?.hdr ?: if (m != null) "SDR" else null)
+                    Line("3D", m?.threeD ?: guessLayout(it.name, 0, 0, false).takeIf { l -> l != 1 }?.let { l -> layoutNames[l] + " (from the name)" })
+                    m?.audio?.forEachIndexed { n, a -> Line(if (n == 0) "Audio" else "", a) }
+                    m?.subs?.takeIf { l -> l.isNotEmpty() }?.let { l -> Line("Subtitles", l.joinToString(", ")) }
+                    Line("Size", m?.size?.takeIf { b -> b > 0 }?.let { b -> MediaInfo.fmtSize(b) })
+                    Line("Bitrate", m?.bitrate?.takeIf { b -> b > 0 }?.let { b -> "%.1f Mb/s".format(b / 1_000_000.0) })
+                    Line("File", it.name)
+                    Line("Where", (if (net) "Network" else "This device") + (if (it.dir.isNotBlank()) " · " + it.dir else ""))
+                    if (reading) Text("Reading the file…", color = dim, fontSize = 13.sp)
+                    else if (m == null) Text("Couldn't read what's inside this file.", color = dim, fontSize = 13.sp)
+                }
+            },
+            confirmButton = { Row {
+                if (pos > 0) TextButton(onClick = { play(pos) }) { Text("Resume") }
+                TextButton(onClick = { play(0L) }) { Text(if (pos > 0) "From the start" else "Play") }
+            } },
+            dismissButton = { TextButton(onClick = { fileCard = null }) { Text("Close") } })
     }
 
     /** A name for the library only. The file keeps its own name. */
@@ -1404,13 +1868,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (added != null) {
                             Text("This folder is in your library.", color = skin.fill)
-                            Pill("Keep folders", added.keep) { Net.putSource(this@MainActivity, added.copy(keep = !added.keep)); netChanged(); rescan() }
+                            Pill("Keep folder structure", added.keep) { setNetFolders(added, !added.keep, false) }
+                            Pill("Keep main folder only", added.key in groupFolders) { setNetFolders(added, false, added.key !in groupFolders) }
                             Pill("Take it out") { removeSource(added) }
                         } else {
-                            Pill("Add this folder") { addSource(here.copy(id = Net.newId(), keep = nvKeep)); nvNote = "Added. Its movies will show up in the library." }
+                            Pill("Add this folder") {
+                                val src = here.copy(id = Net.newId(), keep = nvKeep)
+                                if (!nvKeep) { groupFolders = groupFolders + src.key; store.putSet("groupFolders", groupFolders) }
+                                addSource(src); nvNote = "Added. Its movies will show up in the library."
+                            }
                             Text("as", color = dim)
-                            Pill("Folders kept", nvKeep) { nvKeep = true }
-                            Pill("Just the movies", !nvKeep) { nvKeep = false }
+                            Pill("Folder structure", nvKeep) { nvKeep = true }
+                            Pill("Main folder only", !nvKeep) { nvKeep = false }
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1495,7 +1964,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     @Composable
     private fun Toggle(title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        // the whole row is the switch, not just the knob
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { set(!on) }.padding(vertical = 10.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) { Text(title, fontSize = 16.sp); if (detail.isNotBlank()) Text(detail, color = dim, fontSize = 13.sp) }
             Switch(checked = on, onCheckedChange = set)
         }
@@ -1511,12 +1981,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             Spacer(Modifier.height(12.dp))
             Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
-            Text("Every .iso and video file in these folders (and their subfolders) shows up in the library.", color = dim, fontSize = 13.sp)
+            Text("Every .iso and video file in these folders (and their subfolders) shows up in the library. \"Keep folder structure\" keeps their folders; \"Keep main folder only\" puts every movie from it, from all its subfolders, in one folder named after it.", color = dim, fontSize = 13.sp)
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
             folders.filter { (it in privFolders) == privateView }.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Pill("Keep folders", f in keepFolders) { toggleKeep(f) }
+                    Pill("Keep folder structure", f in keepFolders) { toggleKeep(f) }
+                    Spacer(Modifier.width(6.dp))
+                    Pill("Keep main folder only", f in groupFolders) { toggleGroup(f) }
                     TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
                 }
             }
@@ -1525,11 +1997,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Rescan") { rescan() }
             }
             Text("Network", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
-            Text("Folders and files added from computers on your network. \"Keep folders\" shows them in the library with their folders, instead of all in one list.", color = dim, fontSize = 13.sp)
+            Text("Folders and files added from computers on your network, with the same two choices: keep their folders, or one library folder named after each.", color = dim, fontSize = 13.sp)
             netSources.filter { (it.key in privFolders) == privateView }.forEach { src ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(src.label(netServers), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!src.file) Pill("Keep folders", src.keep) { Net.putSource(this@MainActivity, src.copy(keep = !src.keep)); netChanged(); rescan() }
+                    if (!src.file) {
+                        Pill("Keep folder structure", src.keep) { setNetFolders(src, !src.keep, false) }
+                        Spacer(Modifier.width(6.dp))
+                        Pill("Keep main folder only", src.key in groupFolders) { setNetFolders(src, false, src.key !in groupFolders) }
+                    }
                     TextButton(onClick = { removeSource(src) }) { Text("Remove") }
                 }
             }
@@ -1543,6 +2019,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
             Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
+            // default languages: picked automatically from the language each track is labelled with
+            Text("Default audio", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("The audio track picked when a disc or file starts. A choice you make during playback still wins for that title.", color = dim, fontSize = 13.sp)
+            (listOf("" to "File's own", "device" to "This device") + Lang.choices).chunked(5).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) { row.forEach { (code, n) -> Pill(n, s.prefAudio == code) { applySettings(s.copy(prefAudio = code)) } } }
+            }
+            Text("Default subtitles", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("Subtitles turned on when a disc or file starts, if it has them in this language (in the file, or a subtitle file named like movie.en.srt).", color = dim, fontSize = 13.sp)
+            (listOf("" to "Off", "device" to "This device") + Lang.choices).chunked(5).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) { row.forEach { (code, n) -> Pill(n, s.prefSub == code) { applySettings(s.copy(prefSub = code)) } } }
+            }
             Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             StyleNames.withIndex().chunked(4).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
@@ -1556,14 +2043,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "Double tap the middle: play or pause",
                     "Double tap the left or right side: back or forward 10 seconds",
                     "Pinch and drag the picture: move the screen",
-                    "Pinch with both hands and pull apart: resize (experimental)",
+                    "Point near a corner of the picture: a handle shows. Pinch it and drag to resize",
+                    "Pinch and drag, then pull your hand in or push it out: the screen comes closer or goes further",
+                    "Pinch with both hands and pull apart: resize",
                     "When locked, pinch and hold on the picture until the ring fills to unlock",
                     "Recenter: the screen follows your view, pinch anywhere to drop it there",
                     "Follow (the eye): the screen keeps its spot in your view and remembers it for next time",
                     "Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip 10 seconds",
-                    "VR video: pinch and drag to turn it, two hands apart or together to zoom").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                    "VR video: pinch and drag to turn it, two hands apart or together to zoom",
+                    "VR video: tap to bring the controls up just under where you're looking").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
+            Toggle("VR controls where you look", "In VR videos, the controls come up just under wherever you're looking when you tap. Off: they stay at the front of the video.", s.vrBarAtGaze) { applySettings(s.copy(vrBarAtGaze = it)) }
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
+            Toggle("Draw the app's own pointer on discs", "The system already draws its pointer over the picture. On: the app draws its own too, inside the disc picture.", s.appPointer) { applySettings(s.copy(appPointer = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Video file renderer", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
@@ -1607,7 +2099,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
                 }
             }
-            barNote?.let { Text(it, Modifier.align(Alignment.TopCenter).padding(top = 4.dp).background(Color(0xE6000000), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 5.dp), color = Color.White, fontSize = 13.sp, maxLines = 1) }
+            (barNote ?: picProblem)?.let { Text(it, Modifier.align(Alignment.TopCenter).padding(top = 4.dp).background(Color(0xE6000000), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 5.dp), color = Color.White, fontSize = 13.sp, maxLines = 1) }
             // while the screen is being carried, a pinch on the bar drops it too, whatever button is underneath
             if (gazing) Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { stopGazing() })
         }
@@ -1821,7 +2313,47 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Height", s.height, Settings().height, -1.5f..2.5f, "%+.1f m".format(s.height), true) { s.copy(height = it) }
                 Adjust("Curve", s.curve, Settings().curve, 0f..1f, if (s.curve < 0.02f) "Flat" else "%d%%".format((s.curve * 100).toInt()), true) { s.copy(curve = if (it < 0.03f) 0f else it) }
                 Spacer(Modifier.height(8.dp))
+                Text("Controls", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Adjust("In front of the screen", s.barForward, Settings().barForward, 0f..1.5f, "%.2f m".format(s.barForward), true) { s.copy(barForward = it) }
+                Adjust("Height", -s.barDrop, -Settings().barDrop, -1.2f..1.2f, "%+.2f m".format(-s.barDrop), true) { s.copy(barDrop = -it) }
+                Text("This panel", fontSize = 13.sp, color = skin.text)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("By the controls", !s.drawerBeside) { applySettings(s.copy(drawerBeside = false)); xr.placeControls(controlsShown, drawerOpen) }
+                    Pill("Beside the screen", s.drawerBeside) { applySettings(s.copy(drawerBeside = true)); xr.placeControls(controlsShown, drawerOpen) }
+                }
+                Spacer(Modifier.height(8.dp))
                 if (fileMode) {
+                    // cutout, as DeoVR and 4XVR do: a backdrop colour in the video turns black, which the glasses show as clear,
+                    // so the room shows through it. Kept with this video only.
+                    val k = fileKey
+                    Text("Cutout", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Text("See your room through a green or blue backdrop in this video (kept with this video). The room isn't dimmed while it's on.", fontSize = 12.sp, color = dim)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Off", k.mode == 0) { setKey(k.copy(mode = 0)) }; Pill("Auto", k.mode == 4) { autoKey() }; Pill("Green screen", k.mode == 1) { setKey(k.copy(mode = 1)) } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Blue screen", k.mode == 2) { setKey(k.copy(mode = 2)) }; Pill("Own colour", k.mode == 3) { setKey(k.copy(mode = 3)) } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Pill(if (picking) "Tap the backdrop…" else "Pick from picture", picking) { if (picking) picking = false else startPick() }
+                        if (k.mode != 0) Box(Modifier.size(26.dp).background(Color(k.colour[0], k.colour[1], k.colour[2]), CircleShape).border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape))
+                    }
+                    @Composable fun KeySlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, set: (Float) -> Unit) {
+                        Row(verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = skin.text); Text(shown, fontSize = 13.sp, color = dim) }
+                        Slider(value = value, onValueChange = set, valueRange = range, modifier = Modifier.height(34.dp))
+                    }
+                    if (k.mode == 3 || k.mode == 4) {
+                        val hsv = FloatArray(3).also { android.graphics.Color.RGBToHSV((k.rgb[0] * 255).toInt(), (k.rgb[1] * 255).toInt(), (k.rgb[2] * 255).toInt(), it) }
+                        fun withHsv(h: Float, sat: Float) { val c = android.graphics.Color.HSVToColor(floatArrayOf(h, sat, hsv[2].coerceAtLeast(0.6f))); setKey(k.copy(mode = 3, rgb = listOf(android.graphics.Color.red(c) / 255f, android.graphics.Color.green(c) / 255f, android.graphics.Color.blue(c) / 255f))) }
+                        KeySlider("Hue", hsv[0], 0f..360f, "%d°".format(hsv[0].toInt())) { withHsv(it, hsv[1]) }
+                        KeySlider("Saturation", hsv[1], 0f..1f, "%d%%".format((hsv[1] * 100).toInt())) { withHsv(hsv[0], it) }
+                    }
+                    if (k.mode != 0) {
+                        KeySlider("Strength", k.tol, 0.02f..0.35f, "%d%%".format((k.tol / 0.35f * 100).toInt())) { setKey(k.copy(tol = it)) }
+                        KeySlider("Edge softness", k.soft, 0.01f..0.25f, "%d%%".format((k.soft / 0.25f * 100).toInt())) { setKey(k.copy(soft = it)) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("Sound", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(0 to "3D sound", 1 to "Stereo mix").forEach { (v, n) -> Pill(n, s.surround == v) { setSurround(v) } } }
+                    AudioDelayRow()
+                    Text("3D sound hands 5.1 and 7.1 tracks to the system's spatializer (when it's on and takes them on this output); Stereo mix folds them to two channels in the app. Stereo tracks sound the same either way.", fontSize = 12.sp, color = dim)
+                    Spacer(Modifier.height(8.dp))
                     Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(fileInfo, fontSize = 12.sp, color = dim)
                     layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; saveFileOpts(); applyFileLayout() } } } }
@@ -1871,6 +2403,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
                 Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 Adjust("3D depth shift", s.convergence, Settings().convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
+                Text("Sound", fontSize = 13.sp, color = skin.text)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(0 to "3D sound", 1 to "Stereo mix").forEach { (v, n) -> Pill(n, s.surround == v) { setSurround(v) } } }
+                AudioDelayRow()
                 Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
                 SubsControls(s)
                 }
@@ -1883,16 +2418,200 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** What kind of picture a video track is, in plain words: "Dolby Vision profile 8 (HDR10 compatible)", "HDR10", "SDR". */
+    private fun hdrKind(f: androidx.media3.common.Format): String {
+        val m = (f.sampleMimeType ?: "") + " " + (f.codecs ?: "")
+        return when {
+            m.contains("dolby-vision", true) || Regex("dv[ha][e1v]|dav1").containsMatchIn(m) -> {
+                val p = Regex("dv[ha][e1v]\\.(\\d+)").find(f.codecs ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: Regex("dav1\\.(\\d+)").find(f.codecs ?: "")?.groupValues?.get(1)?.toIntOrNull()
+                "Dolby Vision" + (p?.let { " profile $it" + when (it) { 5 -> " (not HDR10 compatible)"; 8 -> " (HDR10 compatible)"; 7 -> " (two layers, HDR10 compatible)"; 4 -> " (SDR compatible)"; 10 -> " (AV1)"; else -> "" } } ?: "")
+            }
+            f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+            else -> "SDR"
+        }
+    }
+
+    /** Brightest the picture gets, from HDR10 static metadata (MaxCLL, else the mastering display), else 1000 nits. */
+    private fun hdrPeak(f: androidx.media3.common.Format): Float {
+        val b = f.colorInfo?.hdrStaticInfo ?: return 1000f
+        if (b.size < 25) return 1000f
+        fun u16(i: Int) = (b[i].toInt() and 0xff) or ((b[i + 1].toInt() and 0xff) shl 8)
+        val maxCll = u16(21); val master = u16(17)
+        return (if (maxCll in 50..10000) maxCll else if (master in 50..10000) master else 1000).toFloat()
+    }
+
+    private fun codecName(f: androidx.media3.common.Format): String {
+        val c = f.codecs ?: ""
+        return when {
+            c.startsWith("dav1") || f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_AV1 -> "AV1"
+            c.startsWith("dva") || c.startsWith("avc") || f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_H264 -> "H.264"
+            c.startsWith("dvh") || c.startsWith("hvc") || c.startsWith("hev") || f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_H265 -> "HEVC"
+            else -> (f.sampleMimeType ?: "video").substringAfter('/').uppercase()
+        }
+    }
+
+    /** Dolby Vision decoders this device lets apps use. */
+    private val appDvDecoders: List<String> by lazy {
+        try { android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals("video/dolby-vision", true) } }.map { it.name } } catch (t: Throwable) { emptyList() }
+    }
+
+    private val displayLine: String by lazy {
+        try {
+            val d = display
+            val caps = d?.hdrCapabilities
+            val types = caps?.supportedHdrTypes?.toList().orEmpty().mapNotNull { when (it) { 1 -> "Dolby Vision"; 2 -> "HDR10"; 3 -> "HLG"; 4 -> "HDR10+"; else -> null } }
+            (if (types.isEmpty()) "SDR" + (caps?.desiredMaxLuminance?.takeIf { it > 1f }?.let { ", up to %.0f nits".format(it) } ?: "") else types.joinToString(", ") + (caps?.desiredMaxLuminance?.takeIf { it > 1f }?.let { " up to %.0f nits".format(it) } ?: "")) +
+                (if (d?.isWideColorGamut == true) " · wide colour" else "") + " · HDR video is tone mapped by the system"
+        } catch (t: Throwable) { "?" }
+    }
+
+    // ---- sound: what's coming in, how it's decoded and mixed, and where it goes
+
+    private val mediaAttrs by lazy { android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE).build() }
+
+    /** Where media sound is going now: the glasses' speakers, wired or USB headphones, Bluetooth... */
+    private fun audioOutput(): String = try {
+        val devs = if (android.os.Build.VERSION.SDK_INT >= 33) audio.getAudioDevicesForAttributes(mediaAttrs) else emptyList()
+        devs.joinToString(", ") { d ->
+            when (d.type) {
+                android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "the built-in speakers"
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired headphones"
+                android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> "USB audio"
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth (${d.productName})"
+                android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth LE (${d.productName})"
+                android.media.AudioDeviceInfo.TYPE_HDMI -> "HDMI"
+                else -> "device type ${d.type}"
+            }
+        }.ifEmpty { "unknown" }
+    } catch (t: Throwable) { "unknown" }
+
+    private fun fivePointOne() = android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000).setChannelMask(android.media.AudioFormat.CHANNEL_OUT_5POINT1).build()
+
+    /** The system's spatializer (3D sound from surround), and whether it would take 5.1 now. */
+    private fun spatializerLine(): String = try {
+        val sp = audio.spatializer
+        if (!sp.isAvailable) "spatializer: not available for this output"
+        else "spatializer: " + (if (sp.isEnabled) "on" else "off in system settings") + (if (sp.immersiveAudioLevel > 0) ", multichannel" else "") +
+            " · would take 5.1 here: " + (if (sp.canBeSpatialized(mediaAttrs, fivePointOne())) "yes" else "no")
+    } catch (t: Throwable) { "spatializer: ? ($t)" }
+
+    /** The spatializer is there, switched on, and would take 5.1 on the output in use now. */
+    private fun spatialOk(): Boolean = try { audio.spatializer.let { sp -> sp.isAvailable && sp.isEnabled && sp.canBeSpatialized(mediaAttrs, fivePointOne()) } } catch (t: Throwable) { false }
+
+    private fun channelsName(n: Int): String = when (n) { 1 -> "mono"; 2 -> "stereo"; 6 -> "5.1"; 8 -> "7.1"; else -> if (n > 0) "$n channels" else "?" }
+
+    private fun audioRows(): List<Pair<String, String>> {
+        val rows = ArrayList<Pair<String, String>>()
+        val f = audFmt
+        if (f == null) rows.add("Sound" to "no audio track yet")
+        else {
+            val codec = when (f.sampleMimeType) {
+                androidx.media3.common.MimeTypes.AUDIO_AC3 -> "Dolby Digital"; androidx.media3.common.MimeTypes.AUDIO_E_AC3 -> "Dolby Digital Plus"
+                androidx.media3.common.MimeTypes.AUDIO_E_AC3_JOC -> "Dolby Digital Plus (Atmos)"; androidx.media3.common.MimeTypes.AUDIO_TRUEHD -> "Dolby TrueHD"
+                androidx.media3.common.MimeTypes.AUDIO_DTS -> "DTS"; androidx.media3.common.MimeTypes.AUDIO_DTS_HD -> "DTS-HD"; androidx.media3.common.MimeTypes.AUDIO_DTS_X -> "DTS:X"
+                androidx.media3.common.MimeTypes.AUDIO_AAC -> "AAC"; androidx.media3.common.MimeTypes.AUDIO_OPUS -> "Opus"; androidx.media3.common.MimeTypes.AUDIO_FLAC -> "FLAC"
+                androidx.media3.common.MimeTypes.AUDIO_RAW -> "PCM"; else -> f.sampleMimeType?.substringAfter('/') ?: "?"
+            }
+            rows.add("Sound" to listOfNotNull(codec, channelsName(f.channelCount), f.sampleRate.takeIf { it > 0 }?.let { "%.1f kHz".format(it / 1000f).replace(".0 ", " ") },
+                f.bitrate.takeIf { it > 0 }?.let { "${it / 1000} kb/s" }, f.language?.let { Lang.name(it).ifEmpty { it } }).joinToString(" · "))
+            val ff = audDecoder.startsWith("ffmpeg") || audDecoder.startsWith("Ff")
+            rows.add("Audio dec" to (audDecoder.ifEmpty { "starting…" } + if (ff) " (the app's own FFmpeg)" else if (audDecoder.isNotEmpty()) " (the system's)" else ""))
+            rows.add("Mixing" to when {
+                f.channelCount in 1..2 -> "as it comes (${channelsName(f.channelCount)})"
+                surroundOut -> "${channelsName(f.channelCount)} sent as surround to the system's spatializer: 3D sound"
+                ff -> "${channelsName(f.channelCount)} mixed down to stereo by the app (centre and dialogue kept)"
+                else -> "${channelsName(f.channelCount)} mixed down to stereo before output"
+            })
+        }
+        rows.add("Output" to audioOutput() + " · " + spatializerLine())
+        return rows
+    }
+
+    /**
+     * Every 5 s while a file plays: frames shown and dropped, how far ahead the buffer is, and for a file on a share how fast
+     * it's coming in and how much of the time the player's reader sat waiting on the network (near 100% = the network is the limit).
+     * Written to the log as "isoplayer perf" and to the stats card.
+     */
+    private fun perfSample(x: ExoPlayer) {
+        val c = x.videoDecoderCounters?.also { it.ensureUpdated() }
+        val v = longArrayOf(System.nanoTime(), Net.Meter.bytes.get(), Net.Meter.waitNanos.get(), (c?.renderedOutputBufferCount ?: 0).toLong(), (c?.droppedBufferCount ?: 0).toLong())
+        val p = perf; perf = v
+        if (p[0] == 0L) return
+        val dt = (v[0] - p[0]) / 1e9
+        val mbs = (v[1] - p[1]) / dt / 1e6; val wait = (v[2] - p[2]) / 1e9 / dt * 100
+        val net = Net.isNet(discUri ?: Uri.EMPTY)
+        if (net) netLine = "%.1f MB/s from the share · the reader waited on it %.0f%% of the time".format(mbs, wait.coerceAtMost(100.0))
+        android.util.Log.i("isoplayer", "perf: %.1f fps shown, %d dropped, buffer %.1f s, %s, playing %b, state %d, renderer %s".format(
+            (v[3] - p[3]) / dt, v[4] - p[4], (x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f,
+            if (net) "net %.1f MB/s, waited %.0f%%".format(mbs, wait) else "local", x.isPlaying, x.playbackState, if (gl != null) "app" else "system"))
+    }
+
+    /** The file stats: what the file is and what the player is doing with it, one plain line each. */
+    private fun fileStats(): List<Pair<String, String>> {
+        val f = vidFmt
+        val rows = ArrayList<Pair<String, String>>()
+        if (f == null) rows.add("File" to "no video track yet") else {
+            val kind = hdrKind(f)
+            rows.add("File" to listOfNotNull("${f.width}×${f.height}", f.frameRate.takeIf { it > 1f }?.let { "%.3f fps".format(it).trimEnd('0').trimEnd('.') }, codecName(f), (f.bitrate.takeIf { it > 0 } ?: f.averageBitrate.takeIf { it > 0 })?.let { "%.1f Mb/s".format(it / 1e6) }).joinToString(" · "))
+            rows.add("HDR" to kind)
+            val dv = kind.startsWith("Dolby Vision")
+            rows.add("Decoder" to vidDecoder.ifEmpty { "starting…" } + if (dv) (if (appDvDecoders.isEmpty()) " · no Dolby Vision decoder for apps here" else if (vidDecoder in appDvDecoders) " (Dolby Vision)" else if (vidDecoder.isEmpty()) "" else " · plays the base layer (the Dolby Vision decoder, " + appDvDecoders.joinToString() + ", doesn't take this profile)") else "")
+            val g = gl
+            rows.add("Picture" to when {
+                picProblem != null -> picProblem!!
+                g != null && g.dv == 1 -> "app renderer · Dolby Vision applied from each frame's metadata (${DvTap.matched} frames) · " + g.dvStatus.ifEmpty { "starting…" }
+                g != null -> "app renderer" + (if (fileKey.mode != 0) " · cutout on" else "") + " · ${g.frames} frames" + (if (g.error.isNotEmpty()) " · " + g.error else "") + if (kind != "SDR") " · $kind shown as SDR, not tone mapped" else ""
+                kind != "SDR" -> "system renderer · the system tone maps $kind for the display"
+                else -> "system renderer"
+            })
+        }
+        exo?.videoDecoderCounters?.let { c -> c.ensureUpdated(); rows.add("Playback" to "%,d frames shown · %,d dropped · %,d skipped".format(c.renderedOutputBufferCount, c.droppedBufferCount, c.skippedOutputBufferCount)) }
+        exo?.let { x -> rows.add("Buffer" to "%.1f s ahead".format((x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f) + (if (Net.isNet(discUri ?: Uri.EMPTY)) " · over the network" + (if (netLine.isNotEmpty()) " · $netLine" else "") else "") + (if (!x.isCurrentMediaItemSeekable) " · seek index not read yet" else "")) }
+        rows.add("3D" to fileInfo)
+        rows.addAll(audioRows())
+        return rows
+    }
+
     @Composable
     private fun StatsBlock() {
+        if (fileMode) {
+            statTick
+            // one line per row, with room between them, and a little more between the picture, sound and screen groups
+            Column(Modifier.fillMaxWidth().background(Color(0x66000000), RoundedCornerShape(8.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                for ((k, v) in fileStats()) {
+                    if (k == "Sound" || k == "3D") Spacer(Modifier.height(4.dp))
+                    Row {
+                        Text(k, Modifier.width(72.dp), fontSize = 11.sp, lineHeight = 15.sp, color = Color(0xFF8E99A6))
+                        Text(v, fontSize = 11.sp, lineHeight = 15.sp, color = Color(0xFFD0D6DE))
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                StatLines("Display: $displayLine\n" + diag.ifBlank { xr.diagnostics() })
+            }
+            return
+        }
         val o = try { JSONObject(stats.ifBlank { "{}" }) } catch (e: Exception) { JSONObject() }
         val ms = o.optDouble("decodeMs", 0.0)
-        val head = if (fileMode) "file · $fileInfo · " + (gl?.let { "app renderer, ${it.frames} frames " + it.error } ?: "system renderer")
-            else "%dx%d %s · decode %.1f ms (needs < 41.7) · shown %d · late %d · stalls %d · errors %d · audio gaps %d · %s\n%s".format(
-                o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
-                o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread", o.optString("gl"))
-        Text(head + "\n" + diag.ifBlank { xr.diagnostics() }, Modifier.fillMaxWidth().background(Color(0x66000000)).padding(8.dp),
-            fontSize = 11.sp, lineHeight = 14.sp, color = if (ms > 38) Color(0xFFFF8A80) else Color(0xFFD0D6DE))
+        val head = "%dx%d %s · decode %.1f ms (needs < 41.7)\nshown %d · late %d · stalls %d · errors %d · audio gaps %d\n%s\n%s".format(
+            o.optInt("w"), o.optInt("h"), if (o.optBoolean("stereo")) "stereo" else "mono", ms, o.optLong("shown"), o.optLong("dropped"),
+            o.optLong("stalls"), o.optLong("errors"), o.optLong("underruns"), if (escalated || settings.decoder == 2) "multi-thread" else "single thread", o.optString("gl"))
+        val discAudio = playingTitle?.audio?.getOrNull(audioIdx)?.let { a -> "sound: " + a.label + " · decoded by the app, " + if (surroundOut) "kept as 7.1 surround for the spatializer (3D sound)" else "mixed down to stereo" } ?: "sound: none"
+        Column(Modifier.fillMaxWidth().background(Color(0x66000000), RoundedCornerShape(8.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            StatLines(head, if (ms > 38) Color(0xFFFF8A80) else Color(0xFFD0D6DE))
+            Spacer(Modifier.height(2.dp))
+            StatLines(discAudio + "\noutput: " + audioOutput() + " · " + spatializerLine(), Color(0xFFD0D6DE))
+            Spacer(Modifier.height(2.dp))
+            StatLines(diag.ifBlank { xr.diagnostics() })
+        }
+    }
+
+    /** Several lines of stats, each on its own with a little space between, instead of one block of text. */
+    @Composable
+    private fun StatLines(text: String, colour: Color = Color(0xFF8E99A6)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            text.split('\n').filter { it.isNotBlank() }.forEach { Text(it, fontSize = 11.sp, lineHeight = 15.sp, color = colour) }
+        }
     }
 
 }

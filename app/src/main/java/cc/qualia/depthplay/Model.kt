@@ -82,7 +82,49 @@ data class Settings(
     val handToggle: Boolean = true,
     val followDim: Float = 0f,       // dim surroundings while following; follow starts see-through so you can get up and walk  // look at the left hand and pinch: follow on or off
     val hudSet: Boolean = false, val hudX: Float = 0f, val hudY: Float = 0f, val hudZ: Float = -1f, val hudDist: Float = 2f, val hudWidth: Float = 1.6f,
+    val prefAudio: String = "",      // audio language picked automatically: "" the file's own choice, "device", or a language code
+    val prefSub: String = "",        // subtitle language turned on automatically: "" off, "device", or a language code
+    val appPointer: Boolean = false, // draw the app's own pointer on disc pictures too (the system draws one already)
+    val barForward: Float = 0.08f,   // metres the control bar floats in front of the screen
+    val barDrop: Float = 0f,         // metres the control bar hangs lower than right under the screen
+    val drawerBeside: Boolean = false, // More panel beside the screen's right edge instead of at the end of the bar
+    val vrBarAtGaze: Boolean = true, // VR video: the controls come up under wherever the viewer looks
+    val surround: Int = 0,           // surround tracks: 0 3D sound through the system's spatializer when it can take them, 1 always a stereo mix
 )
+
+/**
+ * A video's cutout (chroma key), kept with that video only: 0 off, 1 green screen, 2 blue screen, 3 a colour of its own
+ * ([rgb], picked from the picture or set by hue and saturation), 4 auto (the colour found round the picture's edges, in [rgb]).
+ * [tol]: how far from the key colour still counts as backdrop; [soft]: how gradually the edge goes from cut out to kept.
+ */
+data class KeyOpts(val mode: Int = 0, val rgb: List<Float> = listOf(0.1f, 0.8f, 0.2f), val tol: Float = 0.12f, val soft: Float = 0.08f) {
+    val colour: List<Float> get() = when (mode) { 1 -> listOf(0.1f, 0.8f, 0.2f); 2 -> listOf(0.1f, 0.25f, 0.75f); else -> rgb }
+    fun save(): String = listOf(mode, rgb[0], rgb[1], rgb[2], tol, soft).joinToString(",")
+    companion object {
+        fun load(s: String?): KeyOpts = try {
+            val p = s!!.split(','); KeyOpts(p[0].toInt(), listOf(p[1].toFloat(), p[2].toFloat(), p[3].toFloat()), p[4].toFloat(), p[5].toFloat())
+        } catch (e: Exception) { KeyOpts() }
+    }
+}
+
+/** Language codes as discs and files give them (eng, en, en-US, ger, deu...) brought to one form to compare. */
+object Lang {
+    val choices = listOf("en" to "English", "ja" to "Japanese", "es" to "Spanish", "fr" to "French", "de" to "German", "it" to "Italian",
+        "ko" to "Korean", "zh" to "Chinese", "pt" to "Portuguese", "ru" to "Russian", "nl" to "Dutch", "sv" to "Swedish")
+    private val old = mapOf("ger" to "de", "deu" to "de", "fre" to "fr", "fra" to "fr", "chi" to "zh", "zho" to "zh", "dut" to "nl", "nld" to "nl",
+        "cze" to "cs", "ces" to "cs", "gre" to "el", "ell" to "el", "per" to "fa", "fas" to "fa", "rum" to "ro", "ron" to "ro", "slo" to "sk", "slk" to "sk")
+    private val iso3 by lazy { java.util.Locale.getISOLanguages().associateBy { c -> try { java.util.Locale(c).isO3Language } catch (e: Exception) { c } } }
+    fun key(code: String?): String {
+        val c = code?.trim()?.lowercase()?.substringBefore('-')?.substringBefore('_') ?: return ""
+        if (c.isEmpty() || c == "und") return ""
+        return if (c.length == 3) old[c] ?: iso3[c] ?: c else c
+    }
+    /** The language a preference stands for ("device" is the headset's own). */
+    fun wanted(pref: String): String = if (pref == "device") java.util.Locale.getDefault().language else key(pref)
+    /** A language code as a name people read ("eng" -> English). */
+    fun name(code: String): String = when (code) { "" -> ""; "device" -> "This device (${java.util.Locale.getDefault().displayLanguage})"
+        else -> key(code).let { k -> choices.firstOrNull { it.first == k }?.second ?: try { java.util.Locale(k).displayLanguage.ifBlank { code } } catch (e: Exception) { code } } }
+}
 
 class Store(private val ctx: Context) {
     /** Where a disc's cover picture is cached, keyed by the file it came from. */
@@ -104,6 +146,8 @@ class Store(private val ctx: Context) {
                 o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false), o.optInt("anaType", 0), o.optInt("anaMode2", 0), o.optDouble("anaShift", 0.0).toFloat(), o.optInt("fileRenderer", 0), o.optBoolean("handToggle", true), o.optDouble("followDim", 0.0).toFloat(),
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
+                .copy(prefAudio = o.optString("prefAudio", ""), prefSub = o.optString("prefSub", ""), appPointer = o.optBoolean("appPointer", false),
+                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), vrBarAtGaze = o.optBoolean("vrBarAtGaze", true))
         } catch (e: Exception) { Settings() }
     }
 
@@ -115,6 +159,7 @@ class Store(private val ctx: Context) {
             .put("alwaysResume", s.alwaysResume).put("keepOpened", s.keepOpened).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
             .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("followDim", s.followDim.toDouble()).put("anaType", s.anaType).put("anaMode2", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
+            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("appPointer", s.appPointer).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("vrBarAtGaze", s.vrBarAtGaze)
         p.edit().putString("settings", o.toString()).apply()
     }
 

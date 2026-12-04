@@ -41,5 +41,7 @@ public:
     Player* player_;
     void* stream_ = nullptr;
     std::atomic<bool> restart_{false};
+    int ch_ = 2;                 // channels of the open stream
+    double latency_ = -1;        // the output's latency, smoothed (its raw figure jitters, a lot over Bluetooth)
     std::mutex m_;
 };
