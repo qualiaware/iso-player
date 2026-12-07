@@ -495,12 +495,25 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun openUri(uri: Uri, resume: Store.Recent?, autoPlay: Boolean) {
         if (busy) return
         if (privateView && uri.toString() !in shelf) { shelf = shelf + uri.toString(); store.putSet("private", shelf) }
-        val nm = displayName(uri)
+        // a file from another app (Paragon for a drive, say) can be slow to answer while it's busy: never on the main thread
+        if (uri.scheme == "content") {
+            busy = true
+            lifecycleScope.launch {
+                val (nm, mime) = withContext(Dispatchers.IO) { displayName(uri) to (try { contentResolver.getType(uri) } catch (e: Exception) { null } ?: "") }
+                busy = false
+                openNamed(uri, nm, mime, resume, autoPlay)
+            }
+            return
+        }
+        openNamed(uri, displayName(uri), "", resume, autoPlay)
+    }
+
+    private fun openNamed(uri: Uri, nm: String, mime: String, resume: Store.Recent?, autoPlay: Boolean) {
         if (Plex.isPlex(uri)) { closeDisc(); message = null; startPlex(uri, nm, resume); return }
         // a share file copied to the headset plays from the copy (it's still the share's entry: resume points and all)
         val copy = if (Net.isNet(uri)) Downloads.localUri(uri.toString()) else null
         if (Net.isNet(uri) && copy == null && offlineNow) { message = "You're offline, and this one isn't on the headset. Downloaded titles play."; return }
-        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && (contentResolver.getType(uri) ?: "").startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume, copy ?: uri); return }
+        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && mime.startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume, copy ?: uri); return }
         closeDisc()
         busy = true; message = null; page = "library"
         lifecycleScope.launch {
@@ -547,6 +560,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 for (f in list) try {
                     val tree = Uri.parse(f)
                     fun walk(docId: String, depth: Int, rel: String) {
+                        while (playingTitle != null) Thread.sleep(1000)
                         val kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
                         contentResolver.query(kids, arrayOf("document_id", "_display_name", "mime_type", "last_modified"), null, null, null)?.use { c ->
                             while (c.moveToNext() && out.size < 800) {
@@ -565,6 +579,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 out
             }
             scanDirs = dirs.toMap()
+            refreshVolumes()
             noteAdded(scanned.map { it.first }, dates, seeding, false)
             // network sources are slower, so local files show first and the network ones are added as they answer
             val srcs = if (offlineNow) emptyList() else Net.sources
@@ -1108,8 +1123,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (names != volNames) { volNames = names; store.putMap("volNames", names) }
         volsUp = up + volsUp.filter { it.startsWith("app:") }
         if (trees.isNotEmpty()) lifecycleScope.launch {
-            val ok = withContext(Dispatchers.IO) { trees.groupBy { "app:" + it.authority }.filter { (_, ts) -> ts.any { t -> try {
-                contentResolver.query(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { c -> c.moveToFirst() } == true
+            val have = scanned.map { volOf(it.first) }.filter { it.startsWith("app:") }.toSet()
+            val ok = withContext(Dispatchers.IO) { trees.groupBy { "app:" + it.authority }.filter { (k, ts) -> k in have || ts.any { t -> try {
+                contentResolver.query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), null, null, null, null)?.use { true } == true
             } catch (e: Exception) { false } } }.keys }
             volsUp = up + ok
         }
