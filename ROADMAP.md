@@ -99,9 +99,12 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - Dolby Vision 3D (profile 20, MV-HEVC) in 3D with its real colours: the two-layer stream is folded into one plain HEVC stream so the hardware decoder hands back both eyes, and the app applies the Dolby Vision metadata to each. MP4s that keep their subtitles at the start of the file no longer stall over the network. Processor and graphics load in the stats, and the picture rows tidied. A file's place is kept for every file, not only the last twelve.
 
+## Done in 0.15.0
+
+- Downloads and offline: Plex films, episodes and seasons, and files from shares, to the headset or a plugged-in drive, named the way media apps expect, with Plex's subtitles; they play from the copy and sync back to Plex. Offline mode, by hand or by itself. Local and Network sub-tabs (drives, apps like Paragon, computers) that can be renamed, extras kept with their film, the More panel on either side, and a Network row in the stats.
+
 ## Next
 
-- **Downloads and offline.** Download a film, a season or a show from Plex (or copy one from a share) to the headset, into a plain Movies/ISO Player folder named the way media apps expect. A downloaded title stays the same title: it keeps its place on the Plex tab and in Continue watching, plays from the headset when there's no network, and its resume point and watched mark go back to Plex once it can reach the server.
 - Versions for TV episodes (the same episode on Plex and a share shown once).
 
 - **HDR tone mapping options** for HDR10 and HLG files (Dolby Vision profile 5 already gets the app's own tone mapping), with a choice of curves, a brightness target and dithering so gradients don't band.

@@ -537,6 +537,12 @@ object Plex {
             "&X-Plex-Version=${enc(version)}&X-Plex-Platform=Android&X-Plex-Device=${enc("Android XR")}&X-Plex-Token=${enc(server!!.token)}")
     }
 
+    /** Stops one conversion by its session (a lower-quality download that stopped or was cancelled). */
+    fun stopTranscode(session: String) {
+        if (session.isBlank()) return
+        try { val b = connect(); call("$b/video/:/transcode/universal/stop?session=${enc(session)}", tok = server!!.token, timeout = 4000) } catch (e: Exception) { }
+    }
+
     /** Tells the server to stop converting (it would otherwise go on for a while). */
     fun stopConvert(session: String? = convertSession) {
         val s = session ?: return

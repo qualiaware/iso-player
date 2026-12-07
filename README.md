@@ -15,8 +15,10 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Point it at your movie folders, on the headset or on a computer or NAS on your network (SMB, with network scanning and a folder browser), and it lists every .iso and video file it finds, in one list or with their folders kept, with cover art or a frame from the video as the thumbnail
 - Plex: link your account with a code, pick your film and TV libraries, and they play the original file straight from your server, never converted, so 3D stays 3D. Resume points and watched marks sync both ways. "3D & VR only" keeps your flat films in Plex. Optional lower quality away from home (converted by Plex, in 2D), Plex's subtitle files, skip intro.
 - TV shows, from Plex or from files named like S01E02: one tile per show, seasons and episodes inside, and the next episode plays by itself after a countdown
-- Tabs for All, This headset, Network and Plex, a Continue watching row from everywhere, and the same film in more than one place shown once as its versions
-- Search the library, sort it by recent, name or type, and filter by kind (discs, 3D, VR, 2D, films, shows) and watched state
+- Downloads and offline: Plex films, episodes and seasons, and files from your shares, to the headset or a drive plugged into it, with Plex's subtitles. They play from the copy and sync back to Plex. Offline mode shows and plays only what's on the headset, and comes on by itself with no network.
+- Tabs for All, Local, Network and Plex, with a sub-tab for each drive and computer (renameable), a Continue watching row from everywhere, and the same film in more than one place shown once as its versions
+- Extras (trailers, featurettes, deleted scenes) go with their film instead of filling the library
+- Search the library, sort it by recently added, released or watched, name or type, and filter by kind (discs, 3D, VR, 2D, films, shows) and watched state
 - Covers say what a file really is (3D · MVC, VR · 180, Dolby Vision, HDR) and how far in you are, as words or colour dots, and you can correct a label when a file name gets it wrong
 - Pinch and hold a title to select it, then rename it, take it off the list, move it to the private shelf, or put it in a folder you make in the app. The files themselves are never touched.
 - Details for any video file, Plex title or disc: video, HDR, 3D, audio and subtitle tracks, size and bitrate

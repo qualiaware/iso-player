@@ -108,7 +108,8 @@ class DownloadService : Service() {
                         Src(pos, size, object : java.io.InputStream() {
                             var at = pos
                             override fun read(): Int { val b = ByteArray(1); return if (read(b, 0, 1) <= 0) -1 else b[0].toInt() and 0xff }
-                            override fun read(b: ByteArray, off: Int, len: Int): Int { val n = remote!!.read(at, b, off, len); if (n > 0) at += n; return n }
+                            // a short read (the file changed while it copied) ends it: the length check below sees it's short
+                            override fun read(b: ByteArray, off: Int, len: Int): Int { val n = remote!!.read(at, b, off, len); if (n <= 0) return -1; at += n; return n }
                         }) { }
                     } else {
                         val c = URL(url.toString()).openConnection() as HttpURLConnection
@@ -151,13 +152,19 @@ class DownloadService : Service() {
                     Log.i("isoplayer", "download $uri: $e")
                     if (++tries > 4) { set { it.copy(state = "waiting", err = if (!Downloads.isUp(start.place)) "$where isn't connected" else "Lost the connection; it carries on later") }; return }
                     Thread.sleep(4000L * tries); continue
-                } finally { src.close() }
+                } finally { src.close(); if (converted) Plex.stopTranscode(url?.getQueryParameter("session") ?: "") }
                 if (converted || size <= 0) break
             }
             if (quit) return
             val len = Downloads.lengthOf(this, media)
             if (!converted && size > 0 && len < size) { set { it.copy(state = "waiting", err = "Stopped early; it carries on later") }; return }
-            if (converted) size = len
+            if (converted) {
+                // a converted file has no size to check against: its length must reach the film's (Plex can end a stream early)
+                val want = Plex.titleOf(uri)?.durationMs ?: 0L
+                val got = durationOf(media)
+                if (want > 0 && got != null && got < want * 0.97 - 5000) { set { it.copy(state = "waiting", got = 0, err = "Plex stopped converting early; it starts again later") }; return }
+                size = len
+            }
             try { Downloads.publish(this, media) } catch (e: Exception) { Log.i("isoplayer", "download publish: $e") }
 
             // Plex's subtitle files: one copy kept for the player, one beside the film for other apps (Title (Year).en.srt)
@@ -181,6 +188,12 @@ class DownloadService : Service() {
             set { it.copy(state = "done", got = len, size = if (fin > 0) fin else len, err = "", subs = subs, extra = it.extra + extra) }
         } finally { try { remote?.close() } catch (e: Exception) { } }
     }
+
+    /** A video file's length, as Android reads it (null if it can't tell). */
+    private fun durationOf(media: Uri): Long? = try {
+        val r = android.media.MediaMetadataRetriever()
+        try { r.setDataSource(this, media); r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() } finally { r.release() }
+    } catch (e: Exception) { null }
 
     companion object {
         private const val CHANNEL = "downloads"

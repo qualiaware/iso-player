@@ -58,8 +58,9 @@ object Downloads {
     var target by mutableStateOf(""); private set
     /** Quality for Plex downloads: 0 the original file, else a bitrate Plex converts to. */
     var kbps by mutableStateOf(0); private set
-    /** Offline mode: nothing is fetched until it's off. */
+    /** Offline mode: nothing is fetched until it's off. Kept, so the service knows after the app's been closed. */
     @Volatile var halted = false
+        set(v) { field = v; if (loaded) p.edit().putBoolean("halted", v).apply() }
 
     private val lock = Any()
     val loaded: Boolean get() = ::p.isInitialized
@@ -78,6 +79,7 @@ object Downloads {
         target = p.getString("target", "") ?: ""
         if (target.isNotEmpty() && places.none { it.id == target }) target = ""
         kbps = p.getInt("kbps", 0)
+        halted = p.getBoolean("halted", false)
         up = mapOf("" to true) + places.associate { it.id to true }
     }
 
@@ -237,7 +239,14 @@ object Downloads {
             val pl = placeOf(d.place) ?: return null
             val t = Uri.parse(pl.tree)
             val dir = ensureDir(ctx, t, d.rel.removePrefix("Movies/").trim('/').split('/'))
-            return findOrMake(ctx, t, dir, name, mime)
+            if (!pending) return findOrMake(ctx, t, dir, name, mime)
+            // a file of that name already there belongs to something else: this one gets "Name (2).mkv"
+            var n = name; var k = 2
+            while (true) {
+                val have = child(ctx, t, dir, n, false) ?: return DocumentsContract.createDocument(ctx.contentResolver, dir, mime, n)
+                if (have.toString() == d.media) return have
+                n = name.substringBeforeLast('.') + " ($k)." + name.substringAfterLast('.'); k++
+            }
         }
         val v = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, mime)

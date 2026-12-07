@@ -79,7 +79,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.14.2"
+private const val VERSION = "0.15.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -621,7 +621,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** Fills in missing thumbnails in the background: the cover a disc carries, or a frame from somewhere in a video. */
     private fun fetchCovers() {
         thumbJob?.cancel()
-        val list = (scanned + recents.map { it.uri to it.name }).filter { !Plex.isPlex(it.first) }.distinctBy { it.first }
+        val list = (scanned + recents.map { it.uri to it.name }).filter { !Plex.isPlex(it.first) && !(offlineNow && Net.isNet(it.first)) }.distinctBy { it.first }
         val tmp = java.io.File(cacheDir, "thumbs").apply { mkdirs() }
         thumbJob = lifecycleScope.launch(Dispatchers.IO) {
             var checked = store.set("coverDvChecked")
@@ -754,6 +754,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
                 plexOffline = false
                 mergePlexProgress()
+                Downloads.start(this@MainActivity)        // a download that was waiting for the server can carry on
             } catch (e: Exception) {
                 plexOffline = e is Plex.Unreachable || e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException
                 plexErr = if (plexOffline) "Can't reach the Plex server" + (if (Downloads.list.any { it.done }) " · showing what's downloaded" else "") else e.message ?: e.javaClass.simpleName
@@ -771,7 +772,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
         netDown = cm.activeNetwork == null
         cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(n: android.net.Network) { runOnUiThread { if (netDown) { netDown = false; offlineChanged() } } }
+            override fun onAvailable(n: android.net.Network) { runOnUiThread {
+                if (netDown) { netDown = false; offlineChanged() }
+                else if (!offlineNow) { if (plexOffline && Plex.linked) plexRefresh(false); Downloads.start(this@MainActivity) }
+            } }
             override fun onLost(n: android.net.Network) {
                 lifecycleScope.launch { delay(1500); if (cm.activeNetwork == null && !netDown) { netDown = true; offlineChanged() } }
             }
@@ -1081,7 +1085,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val u = uri.toString()
             val at = startAt ?: if (settings.alwaysResume) resume?.positionMs ?: 0L else 0L
             var conv = false; var kbps = 0
-            val local = Downloads.localUri(u)?.takeIf { l -> Downloads.lengthOf(this@MainActivity, l) > 0 }
+            val local = withContext(Dispatchers.IO) { Downloads.localUri(u)?.takeIf { l -> Downloads.lengthOf(this@MainActivity, l) > 0 } }
             val src = if (local != null) local else if (offlineNow) null else withContext(Dispatchers.IO) {
                 val orig = Plex.playUrl(u)
                 val q = Plex.qualities.getOrNull(Plex.awayQuality)?.second ?: 0
@@ -2741,7 +2745,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val near = films[x.home].orEmpty()
             if (near.isEmpty() && !x.sure) continue          // "Other" with no film beside it: a folder of films, not extras
             all.add(x.c.it.uri)
-            val owner = near.firstOrNull { x.c.base.startsWith(it.base, true) } ?: near.singleOrNull() ?: near.minByOrNull { it.base.lowercase() } ?: continue
+            fun key(s: String) = s.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            val xk = key(x.c.base)
+            val owner = near.firstOrNull { f -> key(f.base).let { k -> k.isNotEmpty() && (xk.startsWith(k) || xk.startsWith(k.replace(Regex("\\s(19|20)\\d\\d\\b.*$"), ""))) } }
+                ?: near.singleOrNull() ?: continue     // several films beside it and no name to go by: it stays an extra of none
             by.getOrPut(owner.it.uri) { mutableListOf() }.add(x.c.it to x.kind)
         }
         return Extras(by.mapValues { (_, l) -> l.sortedWith(compareBy({ it.second }, { it.first.title.lowercase() })) }, all)
