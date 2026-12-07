@@ -952,23 +952,24 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
                     val dpx = dp.sizeInPixels
                     val du = (if (dpx.width > 0) dp.size.width / dpx.width else mPerPx) * scale
                     try { dp.setScale(scale) } catch (t: Throwable) { }
+                    val side = if (st.drawerLeft) -1f else 1f                 // which side: the panel is mirrored for the left
                     if (st.drawerBeside && dome) {
                         // VR: "beside the screen" means up, the way the panel sits up beside a flat screen above its bar.
-                        // Here it stands on the right end of the bar, square on, at the same arm's length.
-                        val c = barCentre + (q * Vector3(0f, 1f, 0f)) * (BAR_H * u / 2f + 0.02f + DRAWER_H * du / 2f) + (q * Vector3(1f, 0f, 0f)) * (BAR_W * u / 2f - DRAWER_W * du / 2f)
+                        // Here it stands on that end of the bar, square on, at the same arm's length.
+                        val c = barCentre + (q * Vector3(0f, 1f, 0f)) * (BAR_H * u / 2f + 0.02f + DRAWER_H * du / 2f) + (q * Vector3(side, 0f, 0f)) * (BAR_W * u / 2f - DRAWER_W * du / 2f)
                         dp.setPose(Pose(c, q))
                     } else if (st.drawerBeside) {
-                        // beside the picture's real right edge (bent in when curved), a small gap away, swung toward the viewer
+                        // beside the picture's real edge (bent in when curved), a small gap away, swung toward the viewer
                         val f = facing(); val (half, sag) = edgeOf(st)
                         val bend = if (sag > 0f) Math.toDegrees((st.width / radiusFor(st) / 2f).toDouble()).toFloat() else 0f
-                        val dq = f * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -(DRAWER_ANGLE * 0.6f + bend))
-                        val hinge = centre(st) + f * Vector3(half + 0.03f * st.width, 0f, sag)
-                        dp.setPose(Pose(hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f), dq))
+                        val dq = f * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -side * (DRAWER_ANGLE * 0.6f + bend))
+                        val hinge = centre(st) + f * Vector3(side * (half + 0.03f * st.width), 0f, sag)
+                        dp.setPose(Pose(hinge + (dq * Vector3(side, 0f, 0f)) * (DRAWER_W * du / 2f), dq))
                     } else {
-                        val dq = q * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -DRAWER_ANGLE)
-                        val hinge = barCentre + (q * Vector3(1f, 0f, 0f)) * (BAR_W / 2f * u + 0.03f)
+                        val dq = q * Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), -side * DRAWER_ANGLE)
+                        val hinge = barCentre + (q * Vector3(side, 0f, 0f)) * (BAR_W / 2f * u + 0.03f)
                         val top = BAR_H * u / 2f + DRAWER_H * du * 0.25f
-                        val c = hinge + (dq * Vector3(1f, 0f, 0f)) * (DRAWER_W * du / 2f) + (q * Vector3(0f, 1f, 0f)) * (top - DRAWER_H * du / 2f)
+                        val c = hinge + (dq * Vector3(side, 0f, 0f)) * (DRAWER_W * du / 2f) + (q * Vector3(0f, 1f, 0f)) * (top - DRAWER_H * du / 2f)
                         dp.setPose(Pose(c, dq))
                     }
                     dp.setEnabled(true)

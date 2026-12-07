@@ -108,6 +108,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var localVol by mutableStateOf<String?>(null)              // the Local tab's sub-tab: null all, "" this headset, else a drive's id
     private var volNames by mutableStateOf(mapOf<String, String>())   // drives seen (their id to their name), kept for when they're unplugged
     private var volsUp by mutableStateOf(setOf<String>())             // the drives plugged in now
+    private var volRenames by mutableStateOf(mapOf<String, String>()) // names given to sources by hand (pinch and hold a sub-tab)
+    private var renamingVol by mutableStateOf<String?>(null)
+    private var treeTitles by mutableStateOf(mapOf<String, String>())  // a folder another app hands over: its own name, as that app gives it
     private var resumeInfo by mutableStateOf<Store.Recent?>(null)
     private var busy by mutableStateOf(false)
     private var message by mutableStateOf<String?>(null)
@@ -344,7 +347,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
-        Plex.load(this, VERSION); Downloads.load(this); watchNetwork(); volNames = store.map("volNames"); refreshVolumes(); watchVolumes(); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
+        Plex.load(this, VERSION); Downloads.load(this); watchNetwork(); volNames = store.map("volNames"); volRenames = store.map("volRenames"); refreshVolumes(); watchVolumes(); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
         keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
         userFolders = store.set("userFolders"); userDir = store.map("userDir")
@@ -800,7 +803,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val size = dls.filter { Downloads.of(it.uri) == null }.sumOf { it.size }
         lifecycleScope.launch {
             val free = withContext(Dispatchers.IO) { Downloads.checkPlaces(this@MainActivity); Downloads.freeBytes(this@MainActivity) }
-            val where = Downloads.placeName(Downloads.target)
+            val where = (listOf(Downloads.Place("", "", "")) + Downloads.places).firstOrNull { it.id == Downloads.target }?.let { placeLabel(it) } ?: Downloads.placeName(Downloads.target)
             if (!Downloads.isUp(Downloads.target)) { message = "$where isn't connected. Plug it in, or pick another place in Settings › Downloads."; return@launch }
             if (size > free - (1L shl 30)) { message = "Not enough space on $where: that's %.1f GB and %.1f GB is free.".format(size / 1e9, free / 1e9); return@launch }
             val n = Downloads.add(this@MainActivity, dls)
@@ -835,6 +838,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Keep main folder only", group) { onGroup() }
             }
         }
+    }
+
+    /** A download place's name: its drive's own name in the app when it's been renamed. */
+    private fun placeLabel(pl: Downloads.Place): String {
+        if (pl.id.isEmpty()) return volName("")
+        val v = try { val t = Uri.parse(pl.tree); volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)).toString()) } catch (e: Exception) { return pl.label }
+        val r = volRenames[v]?.takeIf { it.isNotBlank() } ?: return pl.label
+        return r + (pl.label.substringAfter(" › ", "").takeIf { it.isNotBlank() }?.let { " › $it" } ?: "")
     }
 
     /** Every download, by where it is: how much room each drive has, where new ones go, the quality, and each one's state. */
@@ -878,7 +889,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     FlowRow(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         places.forEach { pl ->
                             val up = Downloads.isUp(pl.id)
-                            Pill(pl.label + if (!up) " (not connected)" else "", Downloads.target == pl.id) { if (up) Downloads.chooseTarget(pl.id) else note("Plug in ${pl.label} first") }
+                            Pill(placeLabel(pl) + if (!up) " (not connected)" else "", Downloads.target == pl.id) { if (up) Downloads.chooseTarget(pl.id) else note("Plug in ${placeLabel(pl)} first") }
                         }
                         Pill("Add a drive or folder…") { picker.launch(null) }
                     }
@@ -902,7 +913,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (mine.isEmpty()) continue
                 val up = Downloads.isUp(pl.id)
                 item(key = "h:" + pl.id) {
-                    Text(pl.label + (if (!up) " · not connected" else "") + " · " + (if (mine.size == 1) "1 title" else "${mine.size} titles") + " · " + gb(Downloads.usedBytes(pl.id)),
+                    Text(placeLabel(pl) + (if (!up) " · not connected" else "") + " · " + (if (mine.size == 1) "1 title" else "${mine.size} titles") + " · " + gb(Downloads.usedBytes(pl.id)),
                         fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = if (up) LocalContentColor.current else dim, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
                 }
                 items(mine, key = { "d:" + it.uri }) { d ->
@@ -912,7 +923,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Column(Modifier.weight(1f)) {
                             Text(d.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(when {
-                                d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in ${pl.label} to play it"
+                                d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in ${placeLabel(pl)} to play it"
                                 d.state == "paused" -> "Paused · ${gb(d.got)} of ${gb(d.size)}"
                                 d.state == "queued" -> "Waiting its turn" + if (d.size > 0) " · ${gb(d.size)}" else ""
                                 d.state == "going" -> (if (d.size > 0) "${(d.fraction * 100).toInt()}% · ${gb(d.got)} of ${gb(d.size)}" else gb(d.got)) + if (d.kbps > 0) " · Plex is converting" else ""
@@ -942,7 +953,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val up = Downloads.isUp(pl.id); val mine = Downloads.usedBytes(pl.id)
         Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(pl.label, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(placeLabel(pl), fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
                     sp != null -> "${gb(mine)} downloads · ${gb((sp.first - sp.second - mine).coerceAtLeast(0))} else · ${gb(sp.second)} free of ${gb(sp.first)}"
                     !up -> "not connected" + if (mine > 0) " · ${gb(mine)} of downloads on it" else ""
@@ -1109,7 +1120,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
         } catch (e: Exception) { "" }
     }
-    private fun volName(v: String): String = if (v.isEmpty()) "This headset" else volNames[v] ?: if (v.startsWith("app:")) "Another app" else "A drive"
+    private fun volName(v: String): String = volRenames[v]?.takeIf { it.isNotBlank() } ?: if (v.isEmpty()) "This headset" else volNames[v] ?: if (v.startsWith("app:")) "Another app" else "A drive"
 
     /** Which drives are plugged in, and their names (kept, so an unplugged drive is still called by its name). */
     private fun refreshVolumes() {
@@ -1128,6 +1139,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 contentResolver.query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), null, null, null, null)?.use { true } == true
             } catch (e: Exception) { false } } }.keys }
             volsUp = up + ok
+            treeTitles = withContext(Dispatchers.IO) { trees.mapNotNull { t -> try {
+                contentResolver.query(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { n -> t.toString() to n } else null }
+            } catch (e: Exception) { null } }.toMap() }
         }
     }
 
@@ -2091,7 +2106,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun seekTo(ms: Long) {
         val t = playingTitle ?: return
-        val target = ms.coerceIn(0, (t.durationMs - 2000).coerceAtLeast(0))
+        // the player's own length when the one noted at the start isn't known (a file whose details couldn't be read)
+        val len = maxOf(t.durationMs, exo?.duration?.takeIf { it > 0 } ?: 0L)
+        val target = if (len > 0) ms.coerceIn(0, (len - 2000).coerceAtLeast(0)) else ms.coerceAtLeast(0)
         if (converting) { reconvert(target); return }
         exo?.let { android.util.Log.i("isoplayer", "seek: to $target ms from ${it.currentPosition}, seekable=${it.isCurrentMediaItemSeekable}, duration ${it.duration}") }
         resumeTarget = null
@@ -2145,6 +2162,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         if (ps != null && canSeek) { pendingSeek = null; android.util.Log.i("isoplayer", "seek: held seek to $ps ms done"); x.seekTo(ps); barNote = null }
                         else if (ps != null && System.currentTimeMillis() - fileStart > 45_000) { pendingSeek = null; note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one.") }
                         positionMs = pendingSeek ?: (x.currentPosition + convOffset)
+                        // the length can arrive after the file's ready (a Matroska file's duration at its end): the bar needs it
+                        if (!converting) x.duration.takeIf { d -> d > 0 }?.let { d -> if (playingTitle != null && playingTitle?.durationMs != d) playingTitle = playingTitle?.copy(durationMs = d) }
                         if (tick % 2 == 0) watchMarkers(positionMs)
                         if (settings.showStats) { stats = "{}"; diag = xr.diagnostics(); statTick++ }
                         if (tick % 20 == 0) perfSample(x)
@@ -2183,6 +2202,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "plex") PlexSettingsPage() else if (page == "downloads") DownloadsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
                             renaming?.let { RenameForm(it) }
+                            renamingVol?.let { VolRenameForm(it) }
                             fileCard?.let { FileCard(it) }
                             versionsFor?.let { VersionsCard(it) }
                             labelFor?.let { LabelCard(it) }
@@ -2582,8 +2602,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** A quieter choice under the tabs (a Plex library): just the word, lit in Plex's colour when it's the one shown. */
     @Composable
-    private fun SubTab(text: String, on: Boolean, colour: Color = PlexAmber, onClick: () -> Unit) {
-        Text(text, Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 6.dp), fontSize = 14.sp,
+    private fun SubTab(text: String, on: Boolean, colour: Color = PlexAmber, onHold: (() -> Unit)? = null, onClick: () -> Unit) {
+        Text(text, Modifier.clip(RoundedCornerShape(6.dp)).combinedClickable(onClick = onClick, onLongClick = onHold).padding(horizontal = 4.dp, vertical = 6.dp), fontSize = 14.sp,
             fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, color = if (on) colour else LocalContentColor.current.copy(alpha = 0.72f), maxLines = 1)
     }
 
@@ -3187,9 +3207,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             if (drives.isNotEmpty()) {
                                 Spacer(Modifier.width(14.dp)); Box(Modifier.width(1.dp).height(18.dp).background(LocalContentColor.current.copy(alpha = 0.15f))); Spacer(Modifier.width(6.dp))
                                 SubTab("Everything", localVol == null, skin.fill) { localVol = null }
-                                SubTab("This headset", localVol == "", skin.fill) { localVol = if (localVol == "") null else "" }
+                                SubTab(volName(""), localVol == "", skin.fill, onHold = { renamingVol = "" }) { localVol = if (localVol == "") null else "" }
                                 drives.forEach { v ->
-                                    SubTab(volName(v) + if (v in volsUp) "" else " · not connected", localVol == v, if (v in volsUp) skin.fill else dim) { localVol = if (localVol == v) null else v }
+                                    SubTab(volName(v) + if (v in volsUp) "" else " · not connected", localVol == v, if (v in volsUp) skin.fill else dim, onHold = { renamingVol = v }) { localVol = if (localVol == v) null else v }
                                 }
                             }
                         }
@@ -3728,6 +3748,27 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             dismissButton = { Row { if (it.uri in names) TextButton(onClick = { done(null) }) { Text("Use the file name") }; TextButton(onClick = { renaming = null }) { Text("Cancel") } } })
     }
 
+    /** A source's own name in the app: a drive, an app's folders (Paragon's long name, say), or this headset. */
+    @Composable
+    private fun VolRenameForm(v: String) {
+        val plain = if (v.isEmpty()) "This headset" else volNames[v] ?: "A drive"
+        var t by remember(v) { mutableStateOf(volName(v)) }
+        fun done(n: String?) {
+            volRenames = if (n.isNullOrBlank() || n.trim() == plain) volRenames - v else volRenames + (v to n.trim())
+            store.putMap("volRenames", volRenames); renamingVol = null
+        }
+        AlertDialog(onDismissRequest = { renamingVol = null },
+            title = { Text("Rename") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(t, { t = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Only the name ISO Player shows for it, on its tab and in Settings. It's called $plain.", color = dim, fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { done(t) }) { Text("Save") } },
+            dismissButton = { Row { if (v in volRenames) TextButton(onClick = { done(null) }) { Text("Use $plain") }; TextButton(onClick = { renamingVol = null }) { Text("Cancel") } } })
+    }
+
     /** Log in to a computer. Remembered (password encrypted) once it connects. */
     @Composable
     private fun LoginForm(start: Net.Server) {
@@ -4128,9 +4169,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
             folders.filter { (it in privFolders) == privateView }.forEach { f ->
                 // the folder's own name, and under it where it is, in plain steps ("Samsung T7 › Movies › 3D")
-                val path = try { android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f)).substringAfter(':', "") } catch (e: Exception) { "" }
-                val vol = try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(f), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f))).toString()) } catch (e: Exception) { "" }
-                FolderRow(path.trim('/').substringAfterLast('/').ifBlank { volName(vol) }, (listOf(volName(vol)) + path.trim('/').split('/').filter { it.isNotBlank() }.dropLast(1)).joinToString("  ›  "),
+                val tu = Uri.parse(f)
+                val tid = try { android.provider.DocumentsContract.getTreeDocumentId(tu) } catch (e: Exception) { "" }
+                // a drive Android mounts names its folder "volume:path"; another app's id is often a path of its own (or says nothing)
+                val path = if (tu.authority == "com.android.externalstorage.documents") tid.substringAfter(':', "") else Uri.decode(tid).let { if (it.contains(':')) it.substringAfter(':') else it }.takeIf { it.contains('/') } ?: ""
+                val parts = path.trim('/').split('/').filter { it.isNotBlank() }
+                val vol = try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(tu, tid).toString()) } catch (e: Exception) { "" }
+                FolderRow(parts.lastOrNull() ?: treeTitles[f] ?: volName(vol), (listOf(volName(vol)) + parts.dropLast(1)).joinToString("  ›  "),
                     f in keepFolders, f in groupFolders, { toggleKeep(f) }, { toggleGroup(f) }, { removeFolder(f) })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
@@ -4466,8 +4511,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 DrawerSection("Controls") {
                 Adjust("In front of the screen", s.barForward, Settings().barForward, 0f..1.5f, "%.2f m".format(s.barForward), true) { s.copy(barForward = it) }
                 Adjust("Height", -s.barDrop, -Settings().barDrop, -1.2f..1.2f, "%+.2f m".format(-s.barDrop), true) { s.copy(barDrop = -it) }
-                PickRow("This panel", if (s.drawerBeside) "Beside the screen" else "By the controls", listOf("By the controls", "Beside the screen"), if (s.drawerBeside) 1 else 0) {
-                    applySettings(s.copy(drawerBeside = it == 1)); xr.placeControls(controlsShown, drawerOpen)
+                val spots = listOf("Right of the screen", "Left of the screen", "Right of the controls", "Left of the controls")
+                val at = (if (s.drawerBeside) 0 else 2) + (if (s.drawerLeft) 1 else 0)
+                PickRow("This panel", spots[at], spots, at) {
+                    applySettings(s.copy(drawerBeside = it < 2, drawerLeft = it % 2 == 1)); xr.placeControls(controlsShown, drawerOpen)
                 }
                 }
                 if (fileMode) {
