@@ -48,6 +48,10 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - **MVC inside MKV.** Files like that play in 2D for now. As an .iso they play in 3D.
 - See [ROADMAP.md](ROADMAP.md) for what's coming.
 
+## Support
+
+ISO Player is free and stays that way. If it's earned a coffee: [Support Qualiaware on Ko-fi](https://ko-fi.com/qualiaware). There's a button for it at the bottom of Settings too.
+
 ## Install
 
 Grab the latest APK from [Releases](../../releases) and sideload it:

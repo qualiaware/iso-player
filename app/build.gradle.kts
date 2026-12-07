@@ -12,8 +12,8 @@ android {
         applicationId = "cc.qualia.depthplay"
         minSdk = 34
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.14.0"
+        versionCode = 31
+        versionName = "0.14.1"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release") } }
     }
@@ -38,6 +38,18 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
+
+// The release notes in docs/releases go into the app (assets/notes) for What's new at the bottom of Settings.
+abstract class CopyNotes : DefaultTask() {
+    @get:InputDirectory abstract val from: DirectoryProperty
+    @get:OutputDirectory abstract val out: DirectoryProperty
+    @TaskAction fun go() {
+        val d = out.get().asFile.resolve("notes"); d.deleteRecursively(); d.mkdirs()
+        from.get().asFile.listFiles { f -> f.name.matches(Regex("v[0-9.]+\\.md")) }?.forEach { it.copyTo(d.resolve(it.name), true) }
+    }
+}
+val copyNotes = tasks.register<CopyNotes>("copyReleaseNotes") { from.set(rootProject.layout.projectDirectory.dir("docs/releases")) }
+androidComponents { onVariants { v -> v.sources.assets?.addGeneratedSourceDirectory(copyNotes, CopyNotes::out) } }
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.11.01"))

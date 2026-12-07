@@ -60,7 +60,7 @@ object Net {
         val leaf: String get() = path.trim('/').substringAfterLast('/').ifBlank { share }
     }
     /** One entry when browsing: a share, a folder or a file. */
-    data class Entry(val name: String, val dir: Boolean, val size: Long)
+    data class Entry(val name: String, val dir: Boolean, val size: Long, val made: Long = 0)
 
     private const val TAG = "isoplayer"
     private const val KEY = "isoplayer-shares"
@@ -218,7 +218,7 @@ object Net {
     /** What's in one folder of a share, folders first. */
     fun list(s: Server, share: String, path: String): List<Entry> = withDisk(s, share) { d ->
         d.list(path.replace('/', '\\').trim('\\')).filter { val n = it.fileName; n != "." && n != ".." && !n.startsWith(".") && !n.startsWith("$") }
-            .map { Entry(it.fileName, it.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L, it.endOfFile) }
+            .map { Entry(it.fileName, it.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L, it.endOfFile, try { it.creationTime.toEpochMillis() } catch (e: Exception) { 0L }) }
             .sortedWith(compareBy<Entry>({ !it.dir }, { it.name.lowercase() }))
     }
 
@@ -226,7 +226,7 @@ object Net {
      * Every disc image and video file in a source, as (address, name, folder path). The folder path starts with the
      * source folder's own name and is only filled in when the source keeps its folder structure.
      */
-    fun scan(src: Source, isMedia: (String) -> Boolean, limit: Int = 800): List<Triple<String, String, String>> {
+    fun scan(src: Source, isMedia: (String) -> Boolean, limit: Int = 800, dates: MutableMap<String, Long>? = null): List<Triple<String, String, String>> {
         val s = servers[src.server] ?: return emptyList()
         if (src.file) return listOf(Triple(uriFor(s.id, src.share, src.path), src.leaf, ""))
         val out = ArrayList<Triple<String, String, String>>()
@@ -236,7 +236,7 @@ object Net {
                 if (out.size >= limit) return
                 val path = if (dir.isEmpty()) f.name else "$dir/${f.name}"
                 if (f.dir) { if (depth < 6) walk(path, "$rel/${f.name}", depth + 1) }
-                else if (isMedia(f.name)) out.add(Triple(uriFor(s.id, src.share, path), f.name, if (src.keep) rel else ""))
+                else if (isMedia(f.name)) { val u = uriFor(s.id, src.share, path); out.add(Triple(u, f.name, if (src.keep) rel else "")); if (f.made > 0) dates?.put(u, f.made) }
             }
         }
         walk(src.path.trim('/'), src.leaf, 0)

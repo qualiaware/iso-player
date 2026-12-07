@@ -91,9 +91,12 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - TV shows (Plex and S01E02-named files), the next episode playing by itself
 - Library tabs, Continue watching, versions of one film, labels on covers, Label as…, disc details, the More panel's fold-away sections
 
+## Done in 0.14.1
+
+- The time, battery and end time on the controls, a sort menu with Recently added and Recently released, 3D & VR only per tab, Look for new files on Plex, a calmer Terminal theme, What's new in Settings, a quicker start
+
 ## Next
 
-- **A see-through glass theme** (0.14.1): translucent panels, soft rounded corners, gentle depth and highlights, the sleek floating-glass look of newer headsets, for the controls, the menus and the icon.
 - **Downloads and offline.** Download a film, a season or a show from Plex (or copy one from a share) to the headset, into a plain Movies/ISO Player folder named the way media apps expect. A downloaded title stays the same title: it keeps its place on the Plex tab and in Continue watching, plays from the headset when there's no network, and its resume point and watched mark go back to Plex once it can reach the server.
 - Versions for TV episodes (the same episode on Plex and a share shown once).
 
@@ -109,6 +112,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 ## Later
 
+- **A prism theme.** The rainbow a CD's underside throws: edges that bend and split the light into a faint spectrum where you look, on the controls and the covers.
 - **A music visualizer.** Nostalgic, in the spirit of the old Windows Media Player and Xbox media player visualizers, for music files and for films' soundtracks, and in 3D around you.
 - **More network options.** FTP and WebDAV.
 - Surround sound output instead of a stereo mixdown.

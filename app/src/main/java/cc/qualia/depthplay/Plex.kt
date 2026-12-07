@@ -30,6 +30,8 @@ object Plex {
         val edition: String, val labels: List<String>, val video: String, val audio: String, val resolution: String,
         // a TV episode: its show (name and key), season and number, and the show's own picture
         val kind: String = "movie", val show: String = "", val showKey: String = "", val season: Int = 0, val ep: Int = 0, val showArt: String = "",
+        val addedAt: Long = 0,          // when it came into the Plex library (seconds)
+        val released: String = "",     // its release (or air) date, yyyy-mm-dd
     ) {
         val isEpisode: Boolean get() = kind == "episode"
         val name: String get() = file.substringAfterLast('/').substringAfterLast('\\')
@@ -57,8 +59,15 @@ object Plex {
         if (p.getString("client", null) == null) p.edit().putString("client", java.util.UUID.randomUUID().toString()).apply()
         servers = try { JSONArray(p.getString("servers", "[]")).let { a -> (0 until a.length()).map { serverFrom(a.getJSONObject(it)) } } } catch (e: Exception) { emptyList() }
         sections = try { JSONArray(p.getString("sections", "[]")).let { a -> (0 until a.length()).map { a.getJSONObject(it).let { o -> Section(o.getString("key"), o.getString("title"), o.optString("type"), o.optInt("count")) } } } } catch (e: Exception) { emptyList() }
-        titles = try { JSONArray(p.getString("titles", "[]")).let { a -> (0 until a.length()).map { titleFrom(a.getJSONObject(it), "") } } } catch (e: Exception) { emptyList() }
         base = p.getString("base", null)
+    }
+
+    @Volatile private var fresh = false     // the titles came from the server in this run
+
+    /** The titles kept from the last sync. A big library takes a moment to read, so this runs off the main thread, after [load]. */
+    fun loadTitles() {
+        val l = try { JSONArray(p.getString("titles", "[]")).let { a -> (0 until a.length()).map { titleFrom(a.getJSONObject(it), "") } } } catch (e: Exception) { emptyList() }
+        if (!fresh && titles.isEmpty()) titles = l
     }
 
     val linked: Boolean get() = !token.isNullOrEmpty()
@@ -253,7 +262,8 @@ object Plex {
             media?.optString("videoCodec") ?: o.optString("video"), media?.optString("audioCodec")?.let { c -> c + (media.optInt("audioChannels").takeIf { it > 0 }?.let { " ${it}ch" } ?: "") } ?: o.optString("audio"),
             media?.optString("videoResolution") ?: o.optString("resolution"),
             o.optString("type", "movie").ifBlank { "movie" }, o.optString("grandparentTitle"), o.optString("grandparentRatingKey"),
-            o.optInt("parentIndex"), o.optInt("index"), o.optString("grandparentArt").ifBlank { o.optString("grandparentThumb") }.ifBlank { o.optString("showArt") })
+            o.optInt("parentIndex"), o.optInt("index"), o.optString("grandparentArt").ifBlank { o.optString("grandparentThumb") }.ifBlank { o.optString("showArt") },
+            o.optLong("addedAt"), o.optString("originallyAvailableAt"))
     }
 
     private fun saveTitles(l: List<Title>) {
@@ -262,8 +272,27 @@ object Plex {
             .put("duration", t.durationMs).put("viewOffset", t.viewOffset).put("viewCount", t.viewCount).put("lastViewedAt", t.lastViewedAt).put("thumb", t.thumb).put("art", t.art)
             .put("librarySectionID", t.section).put("editionTitle", t.edition).put("Label", JSONArray(t.labels.map { JSONObject().put("tag", it) }))
             .put("video", t.video).put("audio", t.audio).put("resolution", t.resolution)
-            .put("type", t.kind).put("grandparentTitle", t.show).put("grandparentRatingKey", t.showKey).put("parentIndex", t.season).put("index", t.ep).put("showArt", t.showArt)) }
+            .put("type", t.kind).put("grandparentTitle", t.show).put("grandparentRatingKey", t.showKey).put("parentIndex", t.season).put("index", t.ep).put("showArt", t.showArt).put("addedAt", t.addedAt).put("originallyAvailableAt", t.released)) }
         p.edit().putString("titles", a.toString()).apply()
+    }
+
+    /**
+     * Asks the server to look through the picked libraries' folders for new or changed files (what Plex calls a library scan),
+     * then waits until it has finished, up to 3 minutes. Only the server's owner may ask; false if it was still going.
+     */
+    fun scanPicked(): Boolean {
+        val s = server ?: throw IllegalStateException("No Plex server picked yet.")
+        if (!s.owned) throw IllegalStateException("Only the owner of ${s.name} can ask it to look for new files.")
+        val b = connect(); val keys = picked
+        for (k in keys) call("$b/library/sections/$k/refresh", tok = s.token)
+        val until = System.currentTimeMillis() + 180_000
+        Thread.sleep(1500)
+        while (System.currentTimeMillis() < until) {
+            val d = JSONObject(call("$b/library/sections", tok = s.token)).getJSONObject("MediaContainer").optJSONArray("Directory") ?: JSONArray()
+            if ((0 until d.length()).map { d.getJSONObject(it) }.none { it.optString("key") in keys && it.optBoolean("refreshing") }) return true
+            Thread.sleep(2000)
+        }
+        return false
     }
 
     /** Every movie in the picked libraries, read again from the server. Big libraries come in pages. */
@@ -285,7 +314,7 @@ object Plex {
         }
         // the server or the libraries changed while this was reading: what it read is stale, keep what's there
         if (serverId != forServer || picked != forPicked) return titles
-        titles = out; saveTitles(out); syncedAt = System.currentTimeMillis()
+        titles = out; fresh = true; saveTitles(out); syncedAt = System.currentTimeMillis()
         return out
     }
 

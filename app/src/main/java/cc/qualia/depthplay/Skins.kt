@@ -70,8 +70,9 @@ val Skins = listOf(
     Skin("Vista Smoke", Color(0xE61B2329), Color(0x66FFFFFF), 12.dp, Color(0x14FFFFFF), Color(0x33FFFFFF), Color(0xFFDFE7EE), 6.dp, Color(0xFF2F5F76), Color.White,
         Color(0xFFB7C6D1), Color(0xFF8FD0E8), panelBrush = listOf(Color(0xE63A474F), Color(0xE61B2329), Color(0xE60E1317)), btnBrush = listOf(Color(0x30FFFFFF), Color(0x08FFFFFF)),
         gloss = true, orb = true, seek = SeekLook.GLOW),
-    Skin("Terminal", Color.Black, Color(0xFF2F7A45), 0.dp, Color.Black, Color.Transparent, Color(0xFF58C777), 0.dp, Color(0xFF58C777), Color.Black,
-        Color(0xFF58C777), Color(0xFF58C777), font = VT, fontScale = 1.35f, scan = true, invertOn = true, words = true, seek = SeekLook.ASCII),
+    // green phosphor, scanlines and the VT323 type, but with icons on square outlined keys instead of bracketed words
+    Skin("Terminal", Color.Black, Color(0xFF2F7A45), 0.dp, Color.Black, Color(0xFF2F7A45), Color(0xFF58C777), 2.dp, Color(0xFF58C777), Color.Black,
+        Color(0xFF58C777), Color(0xFF58C777), font = VT, fontScale = 1.15f, scan = true, invertOn = true, seek = SeekLook.TICKS),
     Skin("Mini player", Color(0xFF1F2127), Color(0xFF4A4D57), 2.dp, Color(0xFF2F3138), Color.Transparent, Color(0xFFC8CCD6), 2.dp, Color(0xFF3A3D46), Color.White,
         Color(0xFF8FB8A6), Color(0xFF6F9A88), font = Silk, fontScale = 0.8f, panelBrush = listOf(Color(0xFF2A2C33), Color(0xFF191A1F)), bevel = true, well = true,
         wellColor = Color(0xFF0A0F0D), seek = SeekLook.TICKS, titleBar = 3, title = Color(0xFF14161A)),
@@ -186,11 +187,18 @@ fun DrawScope.drawSeek(k: Skin, shown: Float) {
 }
 
 /** The strip across the top of a window, where a look has one. */
+/** [status]: the time, battery and when the film ends, small, at the right (blank: none). */
 @Composable
-fun TitleBar(k: Skin, right: String) {
+private fun StatusText(k: Skin, status: String, color: Color = k.text) {
+    if (status.isNotBlank()) Text(status, fontSize = 11.sp * k.fontScale.coerceAtMost(1.15f), color = color.copy(alpha = 0.75f), fontFamily = k.font, maxLines = 1)
+}
+
+@Composable
+fun TitleBar(k: Skin, right: String, status: String = "") {
     when (k.titleBar) {
         1 -> Row(Modifier.fillMaxWidth().padding(3.dp).background(Brush.horizontalGradient(listOf(k.title ?: k.panel, Color(0xFF3A4468)))).padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Player" + if (right.isNotBlank()) " - $right" else "", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+            StatusText(k, status, Color.White); if (status.isNotBlank()) Spacer(Modifier.width(8.dp))
             listOf("_", "□", "×").forEach { s ->
                 Box(Modifier.padding(start = 3.dp).size(18.dp).drawBehind { drawRect(k.btn); bevel(false) }, contentAlignment = Alignment.Center) { Text(s, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = k.fg) }
             }
@@ -200,19 +208,24 @@ fun TitleBar(k: Skin, right: String) {
             drawLine(k.fg, Offset(0f, size.height), Offset(size.width, size.height), 1.5.dp.toPx())
         }) {
             Box(Modifier.align(Alignment.CenterStart).padding(start = 14.dp).size(13.dp).background(k.panel).drawBehind { drawRect(k.fg, style = Stroke(1.5.dp.toPx())) })
+            if (status.isNotBlank()) Box(Modifier.align(Alignment.CenterEnd).padding(end = 10.dp).background(k.panel).padding(horizontal = 8.dp)) { StatusText(k, status, k.fg) }
             Text(if (right.isNotBlank()) right else "ISO Player", Modifier.align(Alignment.Center).background(k.panel).padding(horizontal = 12.dp), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = k.fg, maxLines = 1)
         }
         3 -> Row(Modifier.fillMaxWidth().background(k.title ?: k.panel).padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO PLAYER", fontSize = 10.sp, color = k.text, fontFamily = k.font)
             Spacer(Modifier.weight(1f))
+            StatusText(k, status); if (status.isNotBlank()) Spacer(Modifier.width(10.dp))
             Canvas(Modifier.size(54.dp, 12.dp)) {
                 listOf(0.5f, 0.8f, 1f, 0.65f, 0.9f, 0.4f, 0.7f, 0.3f).forEachIndexed { i, v -> drawRect(k.fill, Offset(i * size.width / 8f, size.height * (1 - v)), Size(size.width / 8f - 2f, size.height * v)) }
             }
         }
         4 -> Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Player", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-            Spacer(Modifier.width(12.dp)); Text(right, fontSize = 13.sp, color = k.text, maxLines = 1)
+            Spacer(Modifier.width(12.dp)); Text(right, Modifier.weight(1f), fontSize = 13.sp, color = k.text, maxLines = 1)
+            StatusText(k, status)
         }
+        // no title strip: just the status, small, at the top right
+        else -> if (status.isNotBlank()) Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 28.dp, top = 7.dp)) { Spacer(Modifier.weight(1f)); StatusText(k, status) }
     }
 }
 

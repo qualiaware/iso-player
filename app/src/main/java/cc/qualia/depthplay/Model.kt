@@ -83,7 +83,7 @@ data class Settings(
     val barStyle: Int = 0,           // 0 console strip, 1 timeline, 2.. skins
     val themeMenus: Boolean = true,
     val meshVariant: Int = 0,
-    val sortBy: Int = 0,             // 0 recently watched, 1 name, 2 type
+    val sortBy: Int = 0,             // 0 recently watched, 1 name, 2 type, 3 recently added, 4 recently released
     val showMask: Int = 15,          // which kinds are listed: 1 discs, 2 VR, 4 3D files, 8 2D files
     val subDelay: Float = 0f,        // seconds, + shows subtitles later
     val domeFov: Float = 180f, val fisheye: Boolean = false,
@@ -106,6 +106,7 @@ data class Settings(
     val versionRule: Int = 0,        // a movie in more than one place: 0 ask, 1 the newest resume point, 2 this headset first, 3 Plex first
     val only3DLocal: Boolean = false, // 3D & VR only for what's on the headset (Plex keeps its own switch)
     val only3DNet: Boolean = false,   // and for network shares
+    val only3DAll: Boolean = false,   // and the All tab's own (each tab keeps its own switch)
     val coverLabels: Int = 0,        // the labels on covers: 0 words ("3D · MVC"), 1 colour dots only, 2 none
     val filmsShows: Int = 0,         // the library shows 0 films and TV shows, 1 films only, 2 shows only
     val autoNext: Boolean = true,    // at the end of an episode, the next one counts down and plays
@@ -115,6 +116,10 @@ data class Settings(
     val seekBack: Int = 10,          // seconds the back button jumps
     val seekFwd: Int = 30,           // seconds the forward button jumps
     val seekTap: Int = 10,           // seconds a double tap on a side, or a sideways two-finger scroll, jumps
+    val showStatus: Boolean = true,  // the time and battery, small, at the top of the player controls
+    val clockStyle: Int = 0,         // that clock: 0 as the headset's own setting, 1 12-hour, 2 24-hour
+    val showEnds: Boolean = true,    // and when the film will end
+    val sortFlip: Boolean = false,   // the other way round from the sort's usual direction (newest first, A to Z)
 )
 
 /**
@@ -167,12 +172,12 @@ class Store(private val ctx: Context) {
                 o.optDouble("width", d.width.toDouble()).toFloat(), o.optDouble("dist", d.distance.toDouble()).toFloat(),
                 o.optDouble("height", 0.0).toFloat(), o.optDouble("curveAmt", 0.0).toFloat(), o.optDouble("subDepthV2", d.subDepth.toDouble()).toFloat(),
                 o.optDouble("subScale", 1.0).toFloat(), o.optDouble("subShift", 0.0).toFloat(), o.optInt("decoder", 0), o.optBoolean("stats", false),
-                o.optBoolean("alwaysResume", true), o.optBoolean("keepOpened", false), o.optBoolean("galleryView", true), o.optBoolean("easy", true), o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
+                o.optBoolean("alwaysResume", true), o.optBoolean("keepOpened", false), o.optBoolean("galleryView", true), true /* easy controls: always on now, no switch */, o.optBoolean("smoothCurve", false), o.optInt("barStyle", 0), o.optBoolean("themeMenus", true), o.optInt("curveMirror", 0),
                 o.optInt("sortBy", 0), o.optInt("showMask", 15), o.optDouble("subDelay", 0.0).toFloat(), o.optDouble("domeFov", 180.0).toFloat(), o.optBoolean("fisheye", false), o.optInt("anaType", 0), o.optInt("anaMode2", 0), o.optDouble("anaShift", 0.0).toFloat(), o.optInt("fileRenderer", 0), o.optBoolean("handToggle", true), o.optDouble("followDim", 0.0).toFloat(),
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
                 .copy(prefAudio = o.optString("prefAudio", ""), prefSub = o.optString("prefSub", ""),
-                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), autoUpdate = o.optBoolean("autoUpdate", true), watchMask = o.optInt("watchMask", 7), whereMask = o.optInt("whereMask", 3), place = o.optInt("place", 0), versionRule = o.optInt("versionRule", 0), only3DLocal = o.optBoolean("only3DLocal", false), only3DNet = o.optBoolean("only3DNet", false), coverLabels = o.optInt("coverLabels", 0), filmsShows = o.optInt("filmsShows", 0), autoNext = o.optBoolean("autoNext", true), nextCountdown = o.optInt("nextCountdown", 10), nextAtCredits = o.optBoolean("nextAtCredits", true), skipIntro = o.optInt("skipIntro", 1), seekBack = o.optInt("seekBack", 10), seekFwd = o.optInt("seekFwd", 30), seekTap = o.optInt("seekTap", 10))
+                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), autoUpdate = o.optBoolean("autoUpdate", true), watchMask = o.optInt("watchMask", 7), whereMask = o.optInt("whereMask", 3), place = o.optInt("place", 0), versionRule = o.optInt("versionRule", 0), only3DLocal = o.optBoolean("only3DLocal", false), only3DNet = o.optBoolean("only3DNet", false), only3DAll = o.optBoolean("only3DAll", o.optBoolean("only3DLocal", false) && o.optBoolean("only3DNet", false)), coverLabels = o.optInt("coverLabels", 0), filmsShows = o.optInt("filmsShows", 0), autoNext = o.optBoolean("autoNext", true), nextCountdown = o.optInt("nextCountdown", 10), nextAtCredits = o.optBoolean("nextAtCredits", true), skipIntro = o.optInt("skipIntro", 1), seekBack = o.optInt("seekBack", 10), seekFwd = o.optInt("seekFwd", 30), seekTap = o.optInt("seekTap", 10), showStatus = o.optBoolean("showStatus", true), clockStyle = o.optInt("clockStyle", 0), showEnds = o.optBoolean("showEnds", true), sortFlip = o.optBoolean("sortFlip", false))
         } catch (e: Exception) { Settings() }
     }
 
@@ -184,7 +189,7 @@ class Store(private val ctx: Context) {
             .put("alwaysResume", s.alwaysResume).put("keepOpened", s.keepOpened).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
             .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("followDim", s.followDim.toDouble()).put("anaType", s.anaType).put("anaMode2", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
-            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("autoUpdate", s.autoUpdate).put("watchMask", s.watchMask).put("whereMask", s.whereMask).put("place", s.place).put("versionRule", s.versionRule).put("only3DLocal", s.only3DLocal).put("only3DNet", s.only3DNet).put("coverLabels", s.coverLabels).put("filmsShows", s.filmsShows).put("autoNext", s.autoNext).put("nextCountdown", s.nextCountdown).put("nextAtCredits", s.nextAtCredits).put("skipIntro", s.skipIntro).put("seekBack", s.seekBack).put("seekFwd", s.seekFwd).put("seekTap", s.seekTap)
+            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("autoUpdate", s.autoUpdate).put("watchMask", s.watchMask).put("whereMask", s.whereMask).put("place", s.place).put("versionRule", s.versionRule).put("only3DLocal", s.only3DLocal).put("only3DNet", s.only3DNet).put("only3DAll", s.only3DAll).put("coverLabels", s.coverLabels).put("filmsShows", s.filmsShows).put("autoNext", s.autoNext).put("nextCountdown", s.nextCountdown).put("nextAtCredits", s.nextAtCredits).put("skipIntro", s.skipIntro).put("seekBack", s.seekBack).put("seekFwd", s.seekFwd).put("seekTap", s.seekTap).put("showStatus", s.showStatus).put("clockStyle", s.clockStyle).put("showEnds", s.showEnds).put("sortFlip", s.sortFlip)
         p.edit().putString("settings", o.toString()).apply()
     }
 

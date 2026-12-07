@@ -78,7 +78,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.14.0"
+private const val VERSION = "0.14.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -194,13 +194,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var search by mutableStateOf("")                          // library search: every word has to be in the title or file name
     private var searchOpen by mutableStateOf(false)                   // the search box shows only after the magnifier is tapped
     // ---- Plex (Plex.kt): titles from a Plex server sit in the library next to the headset's and the network's
+    private var plexReady by mutableStateOf(false)                    // the Plex list kept from last time is read and its names checked
     private var plexTick by mutableStateOf(0)                         // bumped when Plex's list changes
     private var plexBusy by mutableStateOf(false)
     private var plexErr by mutableStateOf<String?>(null)
+    private var plexScanning by mutableStateOf(false)                 // the server is looking through its folders for new files
     private var plexPin by mutableStateOf<Plex.Pin?>(null)             // the code shown while linking an account
     private var plexSection by mutableStateOf("")                     // one Plex library picked on the Plex tab ("" all of them)
     private var plexProbe by mutableStateOf(mapOf<String, String>())   // rating key -> what a look at the file found ("3D MVC", "flat")
     private var progress by mutableStateOf(mapOf<String, Store.Progress>())
+    private var addedAt by mutableStateOf(mapOf<String, Long>())      // when each file came into the library (ms; 0 unknown), for Recently added
     private var versionsFor by mutableStateOf<List<Item>?>(null)       // the "which version?" card
     private var probeJob: Job? = null
     private var disc3d by mutableStateOf(mapOf<String, String>())     // disc image -> "3D" or "2D" (read from its playlists; "3D!"/"2D!" set by hand)
@@ -329,7 +332,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
-        Plex.load(this, VERSION); progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
+        Plex.load(this, VERSION); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
         keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
         userFolders = store.set("userFolders"); userDir = store.map("userDir")
@@ -367,9 +370,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         intent?.let { openFromApp(it) }
         try { java.io.File(cacheDir, "update.apk").delete() } catch (e: Exception) { }
         checkForUpdate()
-        if (Plex.linked) plexRefresh(false)
+        // the Plex list kept from last time is read, and every title's 3D, episode and version checks are worked out,
+        // off the main thread: on a big library that was most of a second of the app starting
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { Plex.loadTitles() }
+            withContext(Dispatchers.Default) { warmNames(Plex.titles.map { t -> Item(Plex.uriOf(t), t.name, null) } + recents.map { r -> Item(r.uri, r.name, r, userDir[r.uri] ?: "") }) }
+            plexReady = true; plexTick++
+            if (Plex.linked) plexRefresh(false)
+        }
         backfillLengths()
     }
+
+    /** Fills the caches behind the library's 3D, episode and version checks. The first pass over a big library is most of the cost of building it, so this runs off the main thread. */
+    private fun warmNames(list: List<Item>) { for (it in list) try { kindFor(it); epOf(it); movieWords(it) } catch (e: Exception) { } }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -508,6 +521,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val list = folders; val priv = privFolders; val keep = keepFolders; val group = groupFolders
         val fromPriv = java.util.Collections.synchronizedSet(HashSet<String>())
         val dirs = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val dates = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val seeding = addedAt.isEmpty()
         lifecycleScope.launch {
             scanned = withContext(Dispatchers.IO) {
                 val out = ArrayList<Pair<String, String>>()
@@ -515,32 +530,35 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     val tree = Uri.parse(f)
                     fun walk(docId: String, depth: Int, rel: String) {
                         val kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
-                        contentResolver.query(kids, arrayOf("document_id", "_display_name", "mime_type"), null, null, null)?.use { c ->
+                        contentResolver.query(kids, arrayOf("document_id", "_display_name", "mime_type", "last_modified"), null, null, null)?.use { c ->
                             while (c.moveToNext() && out.size < 800) {
                                 val id = c.getString(0); val name = c.getString(1) ?: ""; val mime = c.getString(2)
                                 if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { if (depth < 5) walk(id, depth + 1, "$rel/$name") }
                                 else if (name.endsWith(".iso", true) || store.isVideo(name)) {
                                     val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
-                                    out.add(u to name); if (f in priv) fromPriv.add(u); if (f in keep) dirs[u] = rel else if (f in group) dirs[u] = folderLabel(f)
+                                    out.add(u to name); c.getLong(3).let { t -> if (t > 0) dates[u] = t }; if (f in priv) fromPriv.add(u); if (f in keep) dirs[u] = rel else if (f in group) dirs[u] = folderLabel(f)
                                 }
                             }
                         }
                     }
                     walk(android.provider.DocumentsContract.getTreeDocumentId(tree), 0, folderLabel(f))
                 } catch (e: Exception) { }
+                warmNames(out.map { (u, n) -> Item(u, n, null, userDir[u] ?: dirs[u] ?: "") })
                 out
             }
             scanDirs = dirs.toMap()
+            noteAdded(scanned.map { it.first }, dates, seeding, false)
             // network sources are slower, so local files show first and the network ones are added as they answer
             val srcs = Net.sources
             if (srcs.isNotEmpty()) {
                 netBusy = true
                 val found = withContext(Dispatchers.IO) {
-                    srcs.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } }
+                    srcs.flatMap { s -> Net.scan(s, { n -> n.endsWith(".iso", true) || store.isVideo(n) }, dates = dates).also { l -> if (s.key in priv) l.forEach { fromPriv.add(it.first) } }
                         .map { t -> if (s.key in group && !s.file) Triple(t.first, t.second, s.leaf) else t } }
                 }
                 scanned = (scanned + found.map { it.first to it.second }).distinctBy { it.first }
                 scanDirs = scanDirs + found.filter { it.third.isNotEmpty() }.associate { it.first to it.third }
+                noteAdded(found.map { it.first }, dates, seeding, true)
                 netBusy = false
             }
             // what turns up in a folder added from the private shelf goes onto the shelf, once; moving a title back sticks
@@ -548,6 +566,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (fresh.isNotEmpty()) { shelf = shelf + fresh; store.putSet("private", shelf); store.putSet("privSeen", seen + fresh) }
             fetchCovers()
         }
+    }
+
+    /**
+     * Notes when files first turned up, for Recently added. The very first time (nothing noted yet) each gets its own date,
+     * so a library that was already there keeps a sensible order; after that a new file is new as of now, except on a share,
+     * where the date it was made there is when it was added.
+     */
+    private fun noteAdded(uris: List<String>, dates: Map<String, Long>, seeding: Boolean, net: Boolean) {
+        val old = addedAt; val now = System.currentTimeMillis()
+        val new = uris.filter { it !in old }.distinct()
+        if (new.isEmpty()) return
+        addedAt = old + new.associateWith { u -> val d = dates[u]?.takeIf { it in 1..now } ?: 0L; if (seeding) d else if (net && d > 0) d else now }
+        store.putMap("added", addedAt.mapValues { it.value.toString() })
     }
 
     /** Fills in missing thumbnails in the background: the cover a disc carries, or a frame from somewhere in a video. */
@@ -684,6 +715,18 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             plexBusy = false; plexTick++
             fetchCovers(); probePlex()
             if (plexAgain) { plexAgain = false; plexRefresh(false) }
+        }
+    }
+
+    /** Asks the Plex server to look for new files in the picked libraries, then syncs what it found. */
+    private fun plexScan() {
+        if (plexBusy || plexScanning) return
+        plexScanning = true; plexErr = null
+        lifecycleScope.launch {
+            val done = try { withContext(Dispatchers.IO) { Plex.scanPicked() } } catch (e: Exception) { plexErr = e.message ?: e.javaClass.simpleName; null }
+            plexScanning = false
+            if (done != null) plexRefresh(false)
+            if (done == false) plexErr = "Plex is still looking through a big library; tap Sync now again in a bit for the rest."
         }
     }
 
@@ -865,7 +908,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         "remux", "1080p", "2160p", "720p", "4k", "uhd", "x264", "x265", "h264", "h265", "avc", "hdr", "hdr10", "dv", "dovi", "atmos", "truehd", "dts", "hd", "ma", "iso",
         "edition", "vr", "vr180", "180", "360", "proper", "repack", "extended", "imax", "the", "a")
     private val yearRe = Regex("\\b(19[2-9]\\d|20[0-4]\\d)\\b"); private val titleBreaks = Regex("[._\\-\\[\\](){}:,'!]+")
-    private val wordsMemo = HashMap<String, Pair<String, String>>()
+    private val wordsMemo = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
     private fun movieWords(it: Item): Pair<String, String> {
         val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
         val raw = if (t != null) t.title + (if (t.year > 0) " ${t.year}" else "") else it.title
@@ -1024,25 +1067,60 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
         recents.filter { it.uri !in uris && it.name !in names && !Plex.isPlex(it.uri) }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
         // Plex titles from the libraries picked on the Network page
-        if (Plex.linked && plexTick >= 0) {
+        if (Plex.linked && plexReady && plexTick >= 0) {
             val asFolder = Plex.asFolder; val secName = Plex.sections.associate { it.key to it.title }
             Plex.titles.forEach { t -> val u = Plex.uriOf(t)
                 out.add(Item(u, t.name, byUri[u], userDir[u] ?: (if (t.section in asFolder) secName[t.section] ?: "Plex" else ""),
                     this.names[u] ?: if (t.isEpisode) "${t.show} · S${t.season} · E${t.ep} · ${t.title}" else (t.title + if (t.year > 0) " (${t.year})" else ""))) }
         }
-        // 3D & VR only keeps flat Plex films out (search still finds them); ones not looked at yet show once they turn out 3D
-        val only3D = Plex.only3D && search.isBlank()
-        val onlyLocal = settings.only3DLocal && search.isBlank(); val onlyNet = settings.only3DNet && search.isBlank()
-        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindFor(it)) and 1) == 1 &&
-            (settings.watchMask and watchBit(it)) != 0 && (privateView || place == 0 || placeOf(it.uri) == place) &&
-            (!(placeOf(it.uri) == 1 && onlyLocal || placeOf(it.uri) == 2 && onlyNet) || !isFlat(it) || isEp(it)) &&
-            (!Plex.isPlex(it.uri) || ((!only3D || kindFor(it) != 3 || isEp(it)) && (plexSection.isEmpty() || place != 3 || privateView || Plex.titleOf(it.uri)?.section == plexSection))) }
-        val uniq = vis.distinctBy { it.uri }
-        return when (settings.sortBy) {
-            1 -> uniq.sortedBy { it.title.lowercase() }
-            2 -> uniq.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindFor(it)) }.thenBy { it.name.lowercase() })
-            else -> uniq.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenByDescending { progress[it.uri]?.at ?: 0L }.thenBy { it.name.lowercase() })
+        // 3D & VR only keeps flat titles out (search still finds them); Plex ones not looked at yet show once they turn out 3D.
+        // Each tab has its own switch; the private shelf goes by where each title lives.
+        val q = search.isBlank()
+        val onlyPlex = Plex.only3D && q; val onlyLocal = settings.only3DLocal && q; val onlyNet = settings.only3DNet && q; val onlyAll = settings.only3DAll && q
+        // each title's kind and place are worked out once here (this runs over every title whenever the library changes)
+        val st = settings; val tab = place; val hid = hidden; val shf = shelf; val priv = privateView; val sec = plexSection; val prog = progress
+        val kindOfIt = HashMap<String, Int>()
+        val vis = out.filter {
+            if (it.uri in hid || (it.uri in shf) != priv) return@filter false
+            val k = kindFor(it).also { k -> kindOfIt[it.uri] = k }; val pl = placeOf(it.uri)
+            ((st.showMask shr k) and 1) == 1 && (st.watchMask and watchBit(it)) != 0 && (priv || tab == 0 || pl == tab) &&
+                (!(if (!priv && tab == 0) onlyAll else when (pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
+                    !(k == 3 || (k == 0 && disc3d[it.uri]?.startsWith("2D") == true)) || isEp(it)) &&
+                (pl != 3 || sec.isEmpty() || tab != 3 || priv || Plex.titleOf(it.uri)?.section == sec)
         }
+        val uniq = vis.distinctBy { it.uri }
+        val low = HashMap<String, String>(uniq.size * 2); uniq.forEach { low[it.uri] = it.name.lowercase() }
+        val desc = sortDesc(st)
+        // by a date (or other number): titles without one go last whichever way round, ties by name
+        fun byKey(key: (Item) -> Long?): List<Item> {
+            val k = HashMap<String, Long?>(uniq.size * 2); uniq.forEach { k[it.uri] = key(it) }
+            return uniq.sortedWith(Comparator<Item> { a, b -> val x = k[a.uri]; val y = k[b.uri]
+                when { x == null && y == null -> 0; x == null -> 1; y == null -> -1; desc -> y.compareTo(x); else -> x.compareTo(y) } }.thenBy { low[it.uri] })
+        }
+        return when (st.sortBy) {
+            1 -> if (desc) uniq.sortedByDescending { it.title.lowercase() } else uniq.sortedBy { it.title.lowercase() }
+            2 -> { val c = compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindOfIt[it.uri] ?: kindFor(it)) }; uniq.sortedWith((if (desc) c.reversed() else c).thenBy { low[it.uri] }) }
+            3 -> { val added = addedAt; byKey { addedOf(it, added) } }
+            4 -> byKey { releasedOf(it) }
+            else -> { val at = HashMap<Store.Recent, Int>(); recents.forEachIndexed { i, r -> at.putIfAbsent(r, i) }
+                // the recents list's order first (newest at the top), then when a resume point was last set
+                byKey { it.recent?.let { r -> at[r] }?.let { i -> Long.MAX_VALUE - i } ?: prog[it.uri]?.at?.takeIf { a -> a > 0 } } }
+        }
+    }
+
+    /** The sorts that put the newest first unless turned round: the three Recently ones. */
+    private fun sortDesc(s: Settings) = (s.sortBy == 0 || s.sortBy == 3 || s.sortBy == 4) != s.sortFlip
+
+    /** When a title came into the library (ms): Plex's own date for Plex titles, else when the app first found the file. */
+    private fun addedOf(it: Item, added: Map<String, Long>): Long? =
+        if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri)?.addedAt?.takeIf { a -> a > 0 }?.times(1000) else added[it.uri]?.takeIf { a -> a > 0 }
+
+    /** A title's release as yyyymmdd: Plex's date, else the year in its name (taken as mid-year). */
+    private fun releasedOf(it: Item): Long? {
+        val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
+        t?.released?.takeIf { r -> r.length >= 10 }?.let { r -> r.take(10).replace("-", "").toLongOrNull()?.let { d -> return d } }
+        if (t != null && t.year > 0) return t.year * 10000L + 701
+        return movieWords(it).second.toLongOrNull()?.let { y -> y * 10000 + 701 }
     }
 
     /** 1 new, 2 partly watched, 4 watched: for the library's watched filter. */
@@ -1985,6 +2063,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         shadowElevation = 22.dp.toPx() * l.amount; this.shape = shape; clip = false
     }
 
+
     @Composable
     private fun FolderTile(name: String, count: Int, mod: Modifier, plex: Boolean = false) {
         val c = if (plex) PlexAmber else skin.fill
@@ -2063,9 +2142,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AmberPill("3D & VR only", Plex.only3D) { Plex.only3D = !Plex.only3D; plexTick++ }
                     Pill(if (plexBusy) "Syncing…" else "Sync now") { plexRefresh(true) }
-                    Text(if (plexLeft > 0) "Looking for 3D films… $plexLeft to go" else "Synced " + ago(Plex.syncedAt), color = dim, fontSize = 12.sp)
+                    if (sv.owned && Plex.picked.isNotEmpty()) Pill(if (plexScanning) "Plex is looking…" else "Look for new files") { plexScan() }
+                    Text(if (plexScanning) "" else if (plexLeft > 0) "Looking for 3D films… $plexLeft to go" else "Synced " + ago(Plex.syncedAt), color = dim, fontSize = 12.sp)
                 }
-                Text("Plex doesn't list .iso files or disc folders, so discs stay on your shares. Films only for now, not TV shows. Away from home, Plex may want a Plex Pass or Remote Watch Pass; Plex Relay is never used.", color = dim, fontSize = 12.sp)
+                Text("Look for new files asks the server to go through its folders now, as Scan Library Files does in Plex (only on your own server). Plex doesn't list .iso files or disc folders, so discs stay on your shares. Away from home, Plex may want a Plex Pass or Remote Watch Pass; Plex Relay is never used.", color = dim, fontSize = 12.sp)
             }
         }
     }
@@ -2101,7 +2181,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
             Head("In the library")
             Toggle("Plex tab", "All · This headset · Network · Plex. Off: Plex films still show under All.", Plex.showTab) { Plex.showTab = it; plexTick++ }
-            Toggle("Only bring in 3D and VR", "Flat films stay in Plex. Search still finds them.", Plex.only3D) { Plex.only3D = it; plexTick++ }
+            Toggle("3D & VR only in the Plex tab", "Flat films stay out of the Plex tab; search still finds them. The other tabs have their own switch.", Plex.only3D) { Plex.only3D = it; plexTick++ }
             Text("Covers", fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
             Choices(listOf("Backdrop (wide)", "Poster"), Plex.coverKind) { k ->
                 if (k != Plex.coverKind) {
@@ -2199,14 +2279,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** A TV episode: its show (a key to group by, and the name to show), season and number, and its own title. */
     private data class Ep(val showKey: String, val show: String, val season: Int, val ep: Int, val title: String)
-    private val epMemo = HashMap<String, Ep?>()
+    private val epMemo = java.util.concurrent.ConcurrentHashMap<String, Any>()     // an Ep, or noEp for a film
+    private val noEp = Any()
     private val sxe = Regex("^(.*?)[\\s._\\-\\[(]*[Ss](\\d{1,2})[\\s._\\-]*[Ee](\\d{1,3})(.*)$")
     private val nxn = Regex("^(.*?)[\\s._\\-]+(\\d{1,2})x(\\d{2,3})(?![0-9])(.*)$")
     private val epJunk = Regex("(?i)(^|[\\s._\\-\\[(])(480p|576p|720p|1080p|2160p|4k|x264|x265|h264|h265|hevc|web|webrip|web-dl|hdtv|bluray|brrip|dvdrip|hdrip|aac|ac3|dts|proper|repack|10bit)([\\s._\\-\\])]|$).*$")
     private val dotsRe = Regex("[._]+"); private val spacesRe = Regex("\\s+"); private val showYear = Regex("\\s*\\(?(19|20)\\d{2}\\)?$")
 
     /** The episode a title is, from Plex, or from a file name like Show.Name.S01E02 or Show Name - 1x02; null for a film. */
-    private fun epOf(it: Item): Ep? = epMemo.getOrPut(it.uri) {
+    private fun epOf(it: Item): Ep? = epMemo.getOrPut(it.uri) { findEp(it) ?: noEp } as? Ep
+    private fun findEp(it: Item): Ep? = run {
         val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
         when {
             t != null -> if (t.isEpisode) Ep("plex:" + t.showKey, t.show, t.season, t.ep, t.title) else null
@@ -2501,11 +2583,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             confirmButton = { TextButton(onClick = { versionsFor = null }) { Text("Close") } })
     }
 
-    @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
-    @Composable
-    private fun Library() {
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
-        val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
+    /** What the library shows: built only when something it depends on changes (it read every title again on every redraw before). */
+    private class LibModel(val every: List<Item>, val q: List<String>, val subs: java.util.SortedMap<String, List<Item>>, val all: List<Item>, val films: List<Item>,
+        val groups: List<List<Item>>, val versionsOf: Map<String, List<Item>>, val showEps: Map<String, List<Item>>, val hasShows: Boolean, val hasFilms: Boolean,
+        val kindPick: Int, val shown: List<Item>, val cont: List<Item>)
+
+    private fun libModel(): LibModel {
         val every = items()
         // folders from sources that keep their structure: show the ones at this level, and only the files that live here
         val here = libPath
@@ -2518,11 +2601,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (q.isEmpty()) userPaths().filter { (here.isEmpty() && it.isNotEmpty()) || it.startsWith("$here/") }.map { (if (here.isEmpty()) it else it.removePrefix("$here/")).substringBefore('/') }
             .forEach { if (it !in subs) subs[it] = emptyList() }
         val all = if (q.isNotEmpty()) every.filter { matches(it, q) } else every.filter { it.dir == here }
-        // a show's page, when one is open
-        showOpen?.let { k ->
-            val eps = every.filter { epOf(it)?.showKey == k }
-            if (eps.isNotEmpty()) { ShowPage(k, eps); return } else LaunchedEffect(k) { showOpen = null }
-        }
         // the same film in more than one place shows once; picking it asks which (or follows the rule in Settings)
         val films = all.filter { !isEp(it) }
         val groups = versionGroups(films)
@@ -2535,6 +2613,39 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val hasShows = every.any { isEp(it) }; val hasFilms = every.any { !isEp(it) }
         val kindPick = if (hasShows && hasFilms) settings.filmsShows else 0
         val shown = merged.filter { m -> when (kindPick) { 1 -> !isShow(m.uri); 2 -> isShow(m.uri); else -> true } }
+        // Continue watching: what was started and not finished, newest first, from the places this tab shows
+        val cont = if (libPath.isEmpty() && q.isEmpty() && !selecting && !privateView) {
+            val f = versionGroups(every.filter { !isEp(it) && (progress[it.uri]?.pos?.let { p -> p > 0 } ?: ((it.recent?.positionMs ?: 0) > 0)) })
+                .map { g -> g.maxByOrNull { progress[it.uri]?.at ?: 0L }!! }.map { it to (progress[it.uri]?.at ?: 0L) }
+            val s = every.filter { isEp(it) }.groupBy { epOf(it)!!.showKey }.values.mapNotNull { eps ->
+                val sorted = epOrder(eps)
+                val latest = sorted.maxByOrNull { progress[it.uri]?.at ?: 0L } ?: return@mapNotNull null
+                val at = progress[latest.uri]?.at ?: 0L
+                val n = nextEpisode(sorted)
+                if (at <= 0L || n == null) null else if ((progress[n.uri]?.pos ?: 0L) > 0 || progress[latest.uri]?.watched == true) n to at else null
+            }
+            if (kindPick == 1) f.sortedByDescending { it.second }.map { it.first }.take(30)
+            else if (kindPick == 2) s.sortedByDescending { it.second }.map { it.first }.take(30)
+            else (f + s).sortedByDescending { it.second }.map { it.first }.take(30)
+        } else emptyList()
+        return LibModel(every, q, subs, all, films, groups, versionsOf, showEps, hasShows, hasFilms, kindPick, shown, cont)
+    }
+
+    @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+    @Composable
+    private fun Library() {
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
+        val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
+        val model by remember { derivedStateOf { libModel() } }
+        val m = model
+        val every = m.every; val here = libPath; val q = m.q; val subs = m.subs; val all = m.all; val films = m.films; val groups = m.groups
+        val versionsOf = m.versionsOf; val showEps = m.showEps; val hasShows = m.hasShows; val hasFilms = m.hasFilms; val kindPick = m.kindPick
+        val shown = m.shown; val cont = m.cont
+        // a show's page, when one is open
+        showOpen?.let { k ->
+            val eps = every.filter { epOf(it)?.showKey == k }
+            if (eps.isNotEmpty()) { ShowPage(k, eps); return } else LaunchedEffect(k) { showOpen = null }
+        }
         fun epsOf(it: Item) = showEps[it.uri.removePrefix("show://")] ?: emptyList()
         fun play(it: Item) { if (isShow(it.uri)) showOpen = it.uri.removePrefix("show://") else versionsOf[it.uri]?.let { g -> playGroup(g) } ?: playItem(it) }
         fun status(it: Item): String {
@@ -2553,21 +2664,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun pathOf(name: String) = if (here.isEmpty()) name else "$here/$name"
         fun tapFolder(name: String) { if (selecting) { val f = pathOf(name); selFolders = if (f in selFolders) selFolders - f else selFolders + f } else open(name) }
         fun holdFolder(name: String) { selecting = true; selFolders = selFolders + pathOf(name) }
-        // Continue watching: what was started and not finished, newest first, from the places this tab shows
-        val cont = if (libPath.isEmpty() && q.isEmpty() && !selecting && !privateView) {
-            val f = versionGroups(every.filter { !isEp(it) && (progress[it.uri]?.pos?.let { p -> p > 0 } ?: ((it.recent?.positionMs ?: 0) > 0)) })
-                .map { g -> g.maxByOrNull { progress[it.uri]?.at ?: 0L }!! }.map { it to (progress[it.uri]?.at ?: 0L) }
-            val s = every.filter { isEp(it) }.groupBy { epOf(it)!!.showKey }.values.mapNotNull { eps ->
-                val sorted = epOrder(eps)
-                val latest = sorted.maxByOrNull { progress[it.uri]?.at ?: 0L } ?: return@mapNotNull null
-                val at = progress[latest.uri]?.at ?: 0L
-                val n = nextEpisode(sorted)
-                if (at <= 0L || n == null) null else if ((progress[n.uri]?.pos ?: 0L) > 0 || progress[latest.uri]?.watched == true) n to at else null
-            }
-            if (kindPick == 1) f.sortedByDescending { it.second }.map { it.first }.take(30)
-            else if (kindPick == 2) s.sortedByDescending { it.second }.map { it.first }.take(30)
-            else (f + s).sortedByDescending { it.second }.map { it.first }.take(30)
-        } else emptyList()
         @Composable
         fun Checked() = Box(Modifier.fillMaxSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
 
@@ -2641,20 +2737,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         }
                         Spacer(Modifier.weight(1f))
                         Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 2.dp))
-                            listOf("Recent", "Name", "Type").forEachIndexed { v, n -> Pill(n, settings.sortBy == v) { applySettings(settings.copy(sortBy = v)) } }
+                            SortMenu()
                         }
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(LocalContentColor.current.copy(alpha = 0.12f)))
                     }
-                    // the other tabs get the same light row with their own 3D & VR only (All sets every place's at once)
+                    // the other tabs get the same light row, each with its own 3D & VR only
                     if (place != 3 && !selecting && !privateView) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        val on = when (place) { 1 -> settings.only3DLocal; 2 -> settings.only3DNet; else -> settings.only3DLocal && settings.only3DNet && (!Plex.linked || Plex.only3D) }
+                        val on = when (place) { 1 -> settings.only3DLocal; 2 -> settings.only3DNet; else -> settings.only3DAll }
                         DotToggle("3D & VR only", on, skin.fill) {
                             when (place) {
                                 1 -> applySettings(settings.copy(only3DLocal = !on))
                                 2 -> applySettings(settings.copy(only3DNet = !on))
-                                else -> { applySettings(settings.copy(only3DLocal = !on, only3DNet = !on)); if (Plex.linked) { Plex.only3D = !on; plexTick++ } }
+                                else -> applySettings(settings.copy(only3DAll = !on))
                             }
                         }
                         if (hasShows && hasFilms) {
@@ -2662,8 +2757,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             DotToggle("Films", settings.filmsShows == 1, skin.fill) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 1) 0 else 1)) }
                             DotToggle("Shows", settings.filmsShows == 2, skin.fill) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 2) 0 else 2)) }
                         }
-                        if (place == 0 && !on && (settings.only3DLocal || settings.only3DNet || (Plex.linked && Plex.only3D)))
-                            Text("on for " + listOfNotNull(if (settings.only3DLocal) "this headset" else null, if (settings.only3DNet) "the network" else null, if (Plex.linked && Plex.only3D) "Plex" else null).joinToString(", "), color = dim, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
                     }
                     // the Plex tab's own controls: the server, its libraries, 3D & VR only, and how the sync is going
                     if (place == 3 && !selecting && !privateView) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -2687,7 +2780,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             DotToggle("Films", settings.filmsShows == 1) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 1) 0 else 1)) }
                             DotToggle("Shows", settings.filmsShows == 2) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 2) 0 else 2)) }
                         }
-                        Text(when { plexBusy -> "Syncing…"; plexErr != null -> plexErr!!; Plex.picked.isEmpty() -> "Pick libraries on the Network page"
+                        Text(when { plexScanning -> "Plex is looking for new files…"; plexBusy -> "Syncing…"; plexErr != null -> plexErr!!; Plex.picked.isEmpty() -> "Pick libraries on the Network page"
                                 plexLeft > 0 -> "Looking for 3D films… $plexLeft to go"; else -> "Synced " + ago(Plex.syncedAt) + " · tap to sync" },
                             Modifier.clip(RoundedCornerShape(8.dp)).clickable { if (Plex.picked.isEmpty()) page = "network" else plexRefresh(false) }.padding(8.dp),
                             color = if (plexErr != null) Color(0xFFFF8A80) else dim, fontSize = 12.sp)
@@ -3007,7 +3100,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Head("Watched")
                 listOf("New" to 1, "Partly watched" to 2, "Watched" to 4).forEach { (l, b) -> Tick(l, s.watchMask and b != 0) { settings.copy(watchMask = settings.watchMask xor b) } }
                 // where a title lives is the tabs above the list now
-                if (Plex.linked && place != 1 && place != 2) {
+                if (Plex.linked && place == 3) {
                     Text("Plex", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp), color = PlexAmber, fontSize = 12.sp)
                     DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = Plex.only3D, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only titles that are 3D or VR", fontSize = 14.sp) } },
                         onClick = { Plex.only3D = !Plex.only3D; plexTick++ })
@@ -3017,6 +3110,30 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7)) })
             }
         }
+    }
+
+    /** Sort: a list to pick how, and an arrow beside it to turn the order round. */
+    @Composable
+    private fun SortMenu() {
+        var open by remember { mutableStateOf(false) }
+        val s = settings
+        val opts = listOf(3 to "Recently added", 4 to "Recently released", 0 to "Recently watched", 1 to "Name", 2 to "Type")
+        val desc = sortDesc(s)
+        Box {
+            Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable { open = true }.padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Sort  ", color = dim, fontSize = 13.sp)
+                Text(opts.firstOrNull { it.first == s.sortBy }?.second ?: "Recently watched", fontSize = 14.sp)
+                Icon(Ic.chevronDown, null, tint = dim, modifier = Modifier.padding(start = 2.dp).size(18.dp))
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                opts.forEach { (v, n) ->
+                    DropdownMenuItem(text = { Text(n, fontSize = 14.sp, color = if (v == s.sortBy) skin.fill else Color.Unspecified, fontWeight = if (v == s.sortBy) FontWeight.SemiBold else null) },
+                        onClick = { open = false; if (v != settings.sortBy) applySettings(settings.copy(sortBy = v, sortFlip = false)) })
+                }
+            }
+        }
+        val how = when (s.sortBy) { 1 -> if (desc) "Z to A" else "A to Z"; 2 -> if (desc) "Turned round" else "Discs first"; else -> if (desc) "Newest first" else "Oldest first" }
+        IconBtn(if (desc) Ic.sortDown else Ic.sortUp, how, 40.dp, below = true) { applySettings(settings.copy(sortFlip = !settings.sortFlip)) }
     }
 
     /** New folder, Move to folder, or renaming a folder. */
@@ -3463,6 +3580,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
                 Text("· a number is how many versions", color = dim, fontSize = 13.sp)
             }
+            Text("On the player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Toggle("Time and battery", "Small, at the top of the controls, from the headset's own clock and battery.", s.showStatus) { applySettings(settings.copy(showStatus = it)) }
+            if (s.showStatus) {
+                Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Clock", fontSize = 14.sp, modifier = Modifier.padding(end = 6.dp))
+                    listOf("Like the headset", "12-hour", "24-hour").forEachIndexed { i, n -> Pill(n, s.clockStyle == i) { applySettings(settings.copy(clockStyle = i)) } }
+                }
+                Toggle("When it ends", "The time the film or episode will finish, if you keep watching.", s.showEnds) { applySettings(settings.copy(showEnds = it)) }
+            }
             // Plex has a page of its own
             val tick = plexTick
             Row(Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(12.dp)).border(1.dp, PlexAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
@@ -3495,21 +3621,26 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Amounts("Back button", listOf(5, 10, 15, 30, 60), s.seekBack) { settings.copy(seekBack = it) }
             Amounts("Forward button", listOf(10, 15, 30, 60, 120), s.seekFwd) { settings.copy(seekFwd = it) }
             Amounts("Double tap and swipe", listOf(5, 10, 15, 30), s.seekTap) { settings.copy(seekTap = it) }
-            Toggle("Easy controls", "", s.easyControls) { applySettings(s.copy(easyControls = it)) }
+            // how the player is worked, by what you do it with
+            Text("Controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
             Column(Modifier.padding(start = 4.dp, bottom = 8.dp)) {
-                listOf("Tap the picture: show or hide the controls",
-                    "Double tap the middle: play or pause",
-                    "Double tap the left or right side: back or forward ${s.seekTap} seconds",
-                    "Pinch and drag the picture: move the screen",
-                    "Point near a corner of the picture: a handle shows. Pinch it and drag to resize",
-                    "Pinch and drag, then pull your hand in or push it out: the screen comes closer or goes further",
-                    "Pinch with both hands and pull apart: resize",
-                    "When locked, pinch and hold on the picture until the ring fills to unlock",
-                    "Recenter: the screen follows your view, pinch anywhere to drop it there",
-                    "Follow (the eye): the screen keeps its spot in your view and remembers it for next time",
-                    "Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip ${s.seekTap} seconds",
-                    "VR video: pinch and drag to turn it, two hands apart or together to zoom",
-                    "VR video: tap to bring the controls up just under where you're looking").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                val skip = "${s.seekTap} seconds"
+                listOf(
+                    "Hands" to listOf("Tap the picture: show or hide the controls",
+                        "Double tap the middle: play or pause. Double tap the left or right side: back or forward $skip",
+                        "Pinch the picture and drag: move the screen. Pull your hand in or push it out as you drag: closer or further",
+                        "Resize: point near a corner until a handle shows, then pinch it and drag. Or pinch with both hands and pull apart",
+                        "Locked: pinch and hold on the picture until the ring fills to unlock"),
+                    "Buttons on the bar" to listOf("Recenter: the screen follows your view; pinch anywhere to put it down there",
+                        "Follow (the eye): the screen stays in the same spot in your view as you turn, and keeps that spot next time"),
+                    "Puck touchpad (two fingers, pointing at the control bar)" to listOf("Swipe up: a normal screen. Swipe down: follow",
+                        "Swipe left or right: back or forward $skip"),
+                    "VR video" to listOf("Pinch and drag: look around. Both hands apart or together: zoom",
+                        "Tap: the controls come up just under where you're looking"),
+                ).forEach { (head, lines) ->
+                    Text(head, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+                    lines.forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                }
             }
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
             Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
@@ -3577,8 +3708,63 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (shown.isNotEmpty()) Text(shown, Modifier.weight(1f, fill = false), color = dim, fontSize = 13.sp)
             }
             Spacer(Modifier.height(10.dp))
+            // a small way to say thanks
+            Row(Modifier.padding(top = 18.dp, bottom = 10.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFF29ABE0)).clickable { openWeb("https://ko-fi.com/qualiaware") }
+                .padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                // a little cup, drawn
+                androidx.compose.foundation.Canvas(Modifier.size(18.dp, 14.dp)) {
+                    val w = size.width; val h = size.height
+                    drawRoundRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(0f, h * 0.15f), size = androidx.compose.ui.geometry.Size(w * 0.72f, h * 0.85f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(h * 0.2f))
+                    drawCircle(Color.White, radius = h * 0.26f, center = androidx.compose.ui.geometry.Offset(w * 0.78f, h * 0.48f), style = androidx.compose.ui.graphics.drawscope.Stroke(h * 0.13f))
+                    drawCircle(Color(0xFFFF5E5B), radius = h * 0.16f, center = androidx.compose.ui.geometry.Offset(w * 0.36f, h * 0.55f))
+                }
+                Spacer(Modifier.width(10.dp))
+                Text("Support Qualiaware on Ko-fi", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
             Text("ISO Player $VERSION · github.com/qualiaware/iso-player", color = Color(0xFF6F7B87), fontSize = 12.sp)
             Text("For discs you own. Plays unencrypted images only and has no way to decrypt anything.", color = Color(0xFF6F7B87), fontSize = 12.sp)
+            WhatsNew()
+        }
+    }
+
+    /** The release notes that came with the app (docs/releases), newest first: version and text. */
+    private val releaseNotes: List<Pair<String, String>> by lazy {
+        try {
+            assets.list("notes").orEmpty().mapNotNull { f -> Regex("v([0-9.]+)\\.md").matchEntire(f)?.groupValues?.get(1)?.let { v -> v to assets.open("notes/$f").bufferedReader().use { it.readText() } } }
+                .sortedWith { a, b -> val x = a.first.split('.').map { it.toIntOrNull() ?: 0 }; val y = b.first.split('.').map { it.toIntOrNull() ?: 0 }
+                    (0 until maxOf(x.size, y.size)).map { (y.getOrElse(it) { 0 }).compareTo(x.getOrElse(it) { 0 }) }.firstOrNull { it != 0 } ?: 0 }
+        } catch (e: Exception) { emptyList() }
+    }
+
+    /** What changed: this version's notes in small type, the earlier ones folded away under them. */
+    @Composable
+    private fun WhatsNew() {
+        val notes = releaseNotes
+        if (notes.isEmpty()) return
+        var earlier by remember { mutableStateOf(false) }
+        val small = Color(0xFF8A96A3)
+        @Composable fun One(v: String, text: String) {
+            Text(if (v == VERSION) "What's new in $v" else v, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp, bottom = 2.dp))
+            for (raw in text.lines()) {
+                val l = raw.trim().replace("`", "")
+                when {
+                    l.isEmpty() || l.startsWith("On 0.") || l.contains("adb install") -> {}
+                    l.startsWith("**") && l.endsWith("**") -> Text(l.trim('*'), color = small, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
+                    l.startsWith("- ") -> Row(Modifier.padding(start = 4.dp, top = 1.dp)) {
+                        Text("•", color = small, fontSize = 12.sp, modifier = Modifier.width(12.dp)); Text(l.drop(2).replace("**", ""), color = small, fontSize = 12.sp, lineHeight = 16.sp)
+                    }
+                    else -> Text(l.replace("**", ""), color = small, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+            }
+        }
+        Column(Modifier.padding(top = 10.dp).widthIn(max = 760.dp)) {
+            val (v0, t0) = notes.first()
+            One(v0, t0)
+            if (notes.size > 1) {
+                Text(if (earlier) "Hide earlier versions" else "Earlier versions", Modifier.padding(top = 10.dp).clip(RoundedCornerShape(8.dp)).clickable { earlier = !earlier }.padding(vertical = 6.dp, horizontal = 2.dp),
+                    color = skin.fill, fontSize = 12.sp)
+                if (earlier) notes.drop(1).forEach { (v, t) -> One(v, t) }
+            }
         }
     }
 
@@ -3587,6 +3773,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun PlayerUi(t: Title) {
         LaunchedEffect(pop, popTouch) { if (pop != 0) { delay(10_000); showPop(0) } }       // the little slider puts itself away
+        LaunchedEffect(settings.showStatus) { while (settings.showStatus) { delay(15_000); statusTick++ } }
         BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) {
             awaitPointerEventScope {
                 while (true) {
@@ -3643,7 +3830,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         Box(Modifier.fillMaxSize().skinPanel(k, if (console) 36.dp else k.radius)) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
                 Column {
-                    TitleBar(k, fileName.ifBlank { discName })
+                    TitleBar(k, fileName.ifBlank { discName }, statusLine(t))
                     if (k.topSeek) SeekBar(frac, t, Modifier.fillMaxWidth().height(22.dp), k) { seekTo((it * t.durationMs).toLong()) }
                     Column(Modifier.weight(1f).padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.SpaceEvenly) {
                         if (!k.topSeek) Row(if (k.well) Modifier.skinWell(k).padding(horizontal = 12.dp, vertical = 2.dp) else Modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -3994,6 +4181,32 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Toggle("Start counting at the credits", "When Plex has marked where the credits start. Off: only at the very end.", s.nextAtCredits) { applySettings(settings.copy(nextAtCredits = it)) }
         }
     }
+
+    // ---- the time and battery on the player controls
+    private var statusTick by mutableStateOf(0)
+
+    /** "21:42 · battery 68% · ends 23:05", from the headset's own clock and battery; blank when switched off. */
+    private fun statusLine(t: Title): String {
+        if (!settings.showStatus) return ""
+        statusTick.let { }        // read, so the line redraws when the clock ticks
+        val now = java.time.LocalTime.now()
+        val h24 = when (settings.clockStyle) { 1 -> false; 2 -> true; else -> android.text.format.DateFormat.is24HourFormat(this) }
+        val fmt = java.time.format.DateTimeFormatter.ofPattern(if (h24) "H:mm" else "h:mm a")
+        val parts = ArrayList<String>()
+        parts.add(now.format(fmt))
+        battery()?.let { (pct, charging) -> parts.add("battery $pct%" + if (charging) " charging" else "") }
+        if (settings.showEnds && t.durationMs > 0 && positionMs < t.durationMs) parts.add("ends " + now.plusSeconds((t.durationMs - positionMs) / 1000).format(fmt))
+        return parts.joinToString("  ·  ")
+    }
+
+    /** The battery's charge and whether it's charging (the headset's, or the compute unit's it runs on). */
+    private fun battery(): Pair<Int, Boolean>? = try {
+        val i = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = i?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = i?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val st = i?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+        if (level < 0 || scale <= 0) null else (level * 100 / scale) to (st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL)
+    } catch (e: Exception) { null }
 
     /** A part of the More panel that folds away: its name, a word on what it's set to while folded, and an arrow. */
     @Composable
