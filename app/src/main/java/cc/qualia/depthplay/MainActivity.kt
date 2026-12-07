@@ -2017,7 +2017,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Toggle(title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
         // the whole row is the switch, not just the knob
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { set(!on) }.padding(vertical = 10.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text(title, fontSize = 16.sp); if (detail.isNotBlank()) Text(detail, color = dim, fontSize = 13.sp) }
+            Column(Modifier.weight(1f).padding(end = 20.dp)) { Text(title, fontSize = 16.sp); if (detail.isNotBlank()) Text(detail, color = dim, fontSize = 13.sp) }
             Switch(checked = on, onCheckedChange = set)
         }
     }
@@ -2123,8 +2123,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Toggle("Check for updates", "Now and then, ask GitHub whether there's a newer ISO Player and offer it in the library. Nothing about you or your library is sent. Android asks before installing.", s.autoUpdate) { applySettings(s.copy(autoUpdate = it)) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Pill(if (updateState == "checking") "Checking…" else "Check now") { checkForUpdate(true) }
-                val shown = when { update != null && updateState.isEmpty() -> "${update!!.version} is out: see the top of the library."; updateState == "checking" -> ""; else -> updateState }
-                if (shown.isNotEmpty()) Text(shown, color = dim, fontSize = 13.sp)
+                val r = update
+                // a newer release: update from right here, no need to go back to the library
+                if (r != null && !updateState.startsWith("downloading") && updateState != "installing") {
+                    Pill("Update to ${r.version}") { installUpdate() }
+                    Pill("Later") { update = null; updateHidden = true; updateState = "" }
+                }
+                val shown = when { r != null && updateState.isEmpty() -> "You have $VERSION."; updateState == "checking" -> ""; else -> updateState }
+                if (shown.isNotEmpty()) Text(shown, Modifier.weight(1f, fill = false), color = dim, fontSize = 13.sp)
             }
             Spacer(Modifier.height(10.dp))
             Text("ISO Player $VERSION · github.com/qualiaware/iso-player", color = Color(0xFF6F7B87), fontSize = 12.sp)
