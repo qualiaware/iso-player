@@ -105,6 +105,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var fileName = ""
     private var scanned by mutableStateOf(listOf<Pair<String, String>>())
     private var folders by mutableStateOf(listOf<String>())
+    private var localVol by mutableStateOf<String?>(null)              // the Local tab's sub-tab: null all, "" this headset, else a drive's id
+    private var volNames by mutableStateOf(mapOf<String, String>())   // drives seen (their id to their name), kept for when they're unplugged
+    private var volsUp by mutableStateOf(setOf<String>())             // the drives plugged in now
     private var resumeInfo by mutableStateOf<Store.Recent?>(null)
     private var busy by mutableStateOf(false)
     private var message by mutableStateOf<String?>(null)
@@ -320,7 +323,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var wasSeekable = false
     private var fileStart = 0L
     // the last perf sample (time, share bytes, share wait, frames shown, frames dropped) and what it worked out for the network
-    private var perf = LongArray(5); private var netLine = ""
+    private var perf = LongArray(7); private var netLine = ""
+    private var srcRemote = false; private var playingCopy = false    // the file comes over the network; it's a downloaded copy
     private var cpuMs = 0L; private var loadLine = ""
     private var langDone = false
     // the cutout, kept with each video
@@ -340,7 +344,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
-        Plex.load(this, VERSION); Downloads.load(this); watchNetwork(); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
+        Plex.load(this, VERSION); Downloads.load(this); watchNetwork(); volNames = store.map("volNames"); refreshVolumes(); watchVolumes(); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
         keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
         userFolders = store.set("userFolders"); userDir = store.map("userDir")
@@ -1052,8 +1056,41 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun placeName(uri: String): String = when (placeOf(uri)) {
         3 -> "Plex · " + (Plex.server?.name ?: "")
         2 -> netServers[uri.removePrefix("smb://").substringBefore('/')]?.label ?: "Network"
-        else -> "This headset"
+        else -> volName(volOf(uri))
     }
+    /** The storage a local file is on: "" the headset's own, else a drive's id (its UUID, as Android names it). */
+    private val volMemo = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun volOf(uri: String): String = volMemo.getOrPut(uri) {
+        try {
+            val u = Uri.parse(uri)
+            if (u.scheme == "content" && u.authority == "com.android.externalstorage.documents")
+                android.provider.DocumentsContract.getDocumentId(u).substringBefore(':').let { if (it == "primary" || it == "home") "" else it }
+            else ""
+        } catch (e: Exception) { "" }
+    }
+    private fun volName(v: String): String = if (v.isEmpty()) "This headset" else volNames[v] ?: "A drive"
+
+    /** Which drives are plugged in, and their names (kept, so an unplugged drive is still called by its name). */
+    private fun refreshVolumes() {
+        val sm = getSystemService(android.os.storage.StorageManager::class.java)
+        val vols = sm.storageVolumes.filter { !it.isPrimary && it.uuid != null }
+        val up = vols.filter { it.state == android.os.Environment.MEDIA_MOUNTED || it.state == android.os.Environment.MEDIA_MOUNTED_READ_ONLY }.mapNotNull { it.uuid }.toSet()
+        val names = volNames + vols.associate { it.uuid!! to it.getDescription(this) }
+        if (names != volNames) { volNames = names; store.putMap("volNames", names) }
+        volsUp = up
+    }
+
+    /** A drive plugged in or out: the library and the downloads catch up. */
+    private fun watchVolumes() {
+        val sm = getSystemService(android.os.storage.StorageManager::class.java)
+        sm.registerStorageVolumeCallback(mainExecutor, object : android.os.storage.StorageManager.StorageVolumeCallback() {
+            override fun onStateChanged(volume: android.os.storage.StorageVolume) {
+                refreshVolumes(); rescan()
+                lifecycleScope.launch(Dispatchers.IO) { Downloads.checkPlaces(this@MainActivity); withContext(Dispatchers.Main) { if (!offlineNow) Downloads.start(this@MainActivity) } }
+            }
+        })
+    }
+
     /** The tab showing; Plex's falls back to All when no account is linked. */
     private val place: Int get() = if (settings.place == 3 && (!Plex.linked || !Plex.showTab)) 0 else settings.place
 
@@ -1287,7 +1324,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
         // 3D & VR only keeps flat titles out (search still finds them); Plex ones not looked at yet show once they turn out 3D.
         // Each tab has its own switch; the private shelf goes by where each title lives.
-        val q = search.isBlank(); val off = offlineNow
+        val q = search.isBlank(); val off = offlineNow; val lv = localVol
         val onlyPlex = Plex.only3D && q; val onlyLocal = settings.only3DLocal && q; val onlyNet = settings.only3DNet && q; val onlyAll = settings.only3DAll && q
         // each title's kind and place are worked out once here (this runs over every title whenever the library changes)
         val st = settings; val tab = place; val hid = hidden; val shf = shelf; val priv = privateView; val sec = plexSection; val prog = progress
@@ -1299,7 +1336,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 (!(if (!priv && tab == 0) onlyAll else when (pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
                     !(k == 3 || (k == 0 && disc3d[it.uri]?.startsWith("2D") == true)) || isEp(it)) &&
                 (pl != 3 || sec.isEmpty() || tab != 3 || priv || Plex.titleOf(it.uri)?.section == sec) &&
-                (pl == 1 || Downloads.available(it.uri) || !(off || (pl == 3 && (plexOffline || (tab == 3 && st.onlyDownloaded)))))
+                (pl == 1 || Downloads.available(it.uri) || !(off || (pl == 3 && plexOffline) || (tab == pl && st.onlyDownloaded))) &&
+                (tab != 1 || priv || lv == null || volOf(it.uri) == lv)
         }
         val uniq = vis.distinctBy { it.uri }
         val low = HashMap<String, String>(uniq.size * 2); uniq.forEach { low[it.uri] = it.name.lowercase() }
@@ -1622,6 +1660,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             // MP4s get the 3D fixes (ThreeD.kt): stereo view flags some files leave empty, and Dolby Vision 3D read as MV-HEVC
             val net = Net.isNet(src)
             val web = src.scheme == "http" || src.scheme == "https"
+            srcRemote = net || web; playingCopy = src != uri && !net && !web
             val source: androidx.media3.datasource.DataSource.Factory = if (net) Net.Factory() else androidx.media3.datasource.DefaultDataSource.Factory(this@MainActivity)
             val mp4 = listOf(".mp4", ".m4v", ".mov").any { name.endsWith(it, true) }
             setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(if (mp4) StereoFixDataSource.Factory(if (web && !converting) StickySource.Factory(source) else source) else source, ThreeDExtractors(fold = settings.fileRenderer != 1)))
@@ -1633,7 +1672,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }.build()
         exo = p; discUri = uri; fileName = name; discName = name
         fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
-        vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidFold = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(5); netLine = ""
+        vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidFold = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(7); netLine = ""
         fileKey = KeyOpts.load(store.map("keyOpts")[uri.toString()]); picking = false; xr.onPickTap = null
         // the 3D layout and eye order picked for this file last time
         store.map("fileOpts")[uri.toString()]?.split(',').let { o -> fileLayout = o?.getOrNull(0)?.toIntOrNull() ?: 0; fileSwap = o?.getOrNull(1) == "1" }
@@ -2457,7 +2496,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun PlaceTabs() {
         val tick = plexTick
         Row(verticalAlignment = Alignment.Bottom) {
-            listOf("All", "This headset", "Network", "Plex").forEachIndexed { i, n ->
+            listOf("All", "Local", "Network", "Plex").forEachIndexed { i, n ->
                 if (i == 3 && (!Plex.linked || !Plex.showTab)) return@forEachIndexed
                 val on = place == i; val c = if (i == 3) PlexAmber else skin.fill
                 Column(Modifier.width(IntrinsicSize.Max).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp)).clickable { applySettings(settings.copy(place = i)); endSelect() }
@@ -3007,6 +3046,20 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 else -> applySettings(settings.copy(only3DAll = !on))
                             }
                         }
+                        // Local: this headset and each drive, by name (an unplugged one stays, greyed)
+                        if (place == 1) {
+                            val drives = (folders.map { f -> try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(f), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f))).toString()) } catch (e: Exception) { "" } } +
+                                every.filter { placeOf(it.uri) == 1 }.map { volOf(it.uri) }).filter { it.isNotEmpty() }.distinct()
+                            if (localVol != null && localVol != "" && localVol !in drives) LaunchedEffect(localVol) { localVol = null }
+                            if (drives.isNotEmpty()) {
+                                Spacer(Modifier.width(14.dp)); Box(Modifier.width(1.dp).height(18.dp).background(LocalContentColor.current.copy(alpha = 0.15f))); Spacer(Modifier.width(6.dp))
+                                SubTab("Everything", localVol == null, skin.fill) { localVol = null }
+                                SubTab("This headset", localVol == "", skin.fill) { localVol = if (localVol == "") null else "" }
+                                drives.forEach { v ->
+                                    SubTab(volName(v) + if (v in volsUp) "" else " · not connected", localVol == v, if (v in volsUp) skin.fill else dim) { localVol = if (localVol == v) null else v }
+                                }
+                            }
+                        }
                         if (hasShows && hasFilms) {
                             Spacer(Modifier.width(14.dp))
                             DotToggle("Films", settings.filmsShows == 1, skin.fill) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 1) 0 else 1)) }
@@ -3333,7 +3386,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     /** How many of the library's filter groups leave something out. */
-    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7, place == 3 && settings.onlyDownloaded).count { it }
+    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7, (place == 2 || place == 3) && settings.onlyDownloaded).count { it }
 
     /** The Filter button and its menu: kinds, watched state, and where the files are. */
     @Composable
@@ -3361,6 +3414,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text("Plex", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp), color = PlexAmber, fontSize = 12.sp)
                     DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = Plex.only3D, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only titles that are 3D or VR", fontSize = 14.sp) } },
                         onClick = { Plex.only3D = !Plex.only3D; plexTick++ })
+                }
+                if (place == 2 || place == 3) {
+                    if (place == 2) Head("Network")
                     DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = s.onlyDownloaded, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only what's downloaded", fontSize = 14.sp) } },
                         onClick = { applySettings(settings.copy(onlyDownloaded = !settings.onlyDownloaded)) })
                 }
@@ -4615,7 +4671,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
      */
     private fun perfSample(x: ExoPlayer) {
         val c = x.videoDecoderCounters?.also { it.ensureUpdated() }
-        val v = longArrayOf(System.nanoTime(), Net.Meter.bytes.get(), Net.Meter.waitNanos.get(), (c?.renderedOutputBufferCount ?: 0).toLong(), (c?.droppedBufferCount ?: 0).toLong())
+        val uid = android.os.Process.myUid()
+        val v = longArrayOf(System.nanoTime(), Net.Meter.bytes.get(), Net.Meter.waitNanos.get(), (c?.renderedOutputBufferCount ?: 0).toLong(), (c?.droppedBufferCount ?: 0).toLong(),
+            android.net.TrafficStats.getUidRxBytes(uid), android.net.TrafficStats.getUidTxBytes(uid))
         val p = perf; perf = v
         if (p[0] == 0L) return
         val dt = (v[0] - p[0]) / 1e9
@@ -4627,7 +4685,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val cpuPct = (cpu - cpuMs) / (dt * 1000) * 100; cpuMs = cpu
         val gpuPct = try { java.io.File("/sys/class/kgsl/kgsl-3d0/gpubusy").readText().trim().split(Regex("\\s+")).let { val b = it[0].toDouble(); val t = it[1].toDouble(); if (t > 0) b / t * 100 else null } } catch (e: Exception) { null }
         loadLine = "app CPU %.0f%% of one core (%.0f%% of all %d)".format(cpuPct, cpuPct / cores, cores) + (gpuPct?.let { " · GPU %.0f%% busy (whole headset)".format(it) } ?: "")
-        if (net) netLine = "%.1f MB/s from the share · the reader waited on it %.0f%% of the time".format(mbs, wait.coerceAtMost(100.0))
+        // the Network row: down and up for the whole app (a running download counts too), against what the file needs
+        val down = (v[5] - p[5]) * 8 / dt / 1e6; val up = (v[6] - p[6]) * 8 / dt / 1e6
+        val need = vidFmt?.let { f -> (f.bitrate.takeIf { it > 0 } ?: f.averageBitrate.takeIf { it > 0 }) }?.let { it / 1e6 }
+        netLine = when {
+            playingCopy -> "not used · playing the copy on the headset"
+            !srcRemote -> ""
+            else -> "down %.1f Mb/s · up %.2f Mb/s".format(down, up) + (need?.let { " · the file needs about %.0f".format(it) } ?: "") +
+                (if (net) " · waited on the share %.0f%% of the time".format(wait.coerceAtMost(100.0)) else "") +
+                (if (Downloads.list.any { it.state == "going" }) " · a download is running too" else "")
+        }
         android.util.Log.i("isoplayer", "perf: %.1f fps shown, %d dropped, buffer %.1f s, %s, playing %b, state %d, renderer %s, ${loadLine.replace("%", "%%")}".format(
             (v[3] - p[3]) / dt, v[4] - p[4], (x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f,
             if (net) "net %.1f MB/s, waited %.0f%%".format(mbs, wait) else "local", x.isPlaying, x.playbackState, if (gl != null) "app" else "system"))
@@ -4658,7 +4725,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
         exo?.videoDecoderCounters?.let { c -> c.ensureUpdated(); rows.add("Playback" to "%,d frames shown · %,d dropped · %,d skipped".format(c.renderedOutputBufferCount, c.droppedBufferCount, c.skippedOutputBufferCount)) }
         if (loadLine.isNotEmpty()) rows.add("Load" to loadLine)
-        exo?.let { x -> rows.add("Buffer" to "%.1f s ahead".format((x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f) + (if (Net.isNet(discUri ?: Uri.EMPTY)) " · over the network" + (if (netLine.isNotEmpty()) " · $netLine" else "") else "") + (if (!x.isCurrentMediaItemSeekable) " · seek index not read yet" else "")) }
+        exo?.let { x -> rows.add("Buffer" to "%.1f s ahead".format((x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f) + (if (!x.isCurrentMediaItemSeekable) " · seek index not read yet" else "")) }
+        if (srcRemote || playingCopy) rows.add("Network" to netLine.ifEmpty { if (playingCopy) "not used · playing the copy on the headset" else "measuring…" })
         rows.add("3D" to fileInfo)
         rows.addAll(audioRows())
         return rows
