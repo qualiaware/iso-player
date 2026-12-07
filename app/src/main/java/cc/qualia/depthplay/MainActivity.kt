@@ -1285,6 +1285,20 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun Root() {
         val t = playingTitle
+        // Back: one step back inside the app (settings, network, a disc, a folder, search, the private shelf) before it ever leaves
+        androidx.activity.compose.BackHandler(enabled = t == null && (page != "library" || disc != null || selecting || searchOpen || search.isNotEmpty() || libPath.isNotEmpty() || privateView || fileCard != null || folderDialog != null)) {
+            when {
+                fileCard != null -> fileCard = null
+                folderDialog != null -> folderDialog = null
+                page == "network" -> nvUp()
+                page != "library" -> page = "library"
+                disc != null -> closeDisc()
+                selecting -> endSelect()
+                searchOpen || search.isNotEmpty() -> { search = ""; searchOpen = false }
+                libPath.isNotEmpty() -> libPath = libPath.substringBeforeLast('/', "")
+                privateView -> privateView = false
+            }
+        }
         if (t != null) {
             LaunchedEffect(t) {
                 var tick = 0
@@ -2074,6 +2088,21 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** A setting picked from a list: name and words on the left, the current choice as a button that opens the list. */
+    @Composable
+    private fun Choice(title: String, detail: String, options: List<Pair<String, String>>, value: String, pick: (String) -> Unit) {
+        var open by remember { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 20.dp)) { Text(title, fontSize = 16.sp); Text(detail, color = dim, fontSize = 13.sp) }
+            Box {
+                Pill((options.firstOrNull { it.first == value }?.second ?: value) + "  ▾") { open = true }
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    options.forEach { (v, n) -> DropdownMenuItem(text = { Text((if (v == value) "● " else "") + n, fontSize = 14.sp) }, onClick = { open = false; pick(v) }) }
+                }
+            }
+        }
+    }
+
     @Composable
     private fun SettingsPage() {
         val s = settings
@@ -2083,56 +2112,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Spacer(Modifier.width(14.dp)); Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(12.dp))
-            Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
-            Text("Every .iso and video file in these folders (and their subfolders) shows up in the library. \"Keep folder structure\" keeps their folders; \"Keep main folder only\" puts every movie from it, from all its subfolders, in one folder named after it.", color = dim, fontSize = 13.sp)
-            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
-            folders.filter { (it in privFolders) == privateView }.forEach { f ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Pill("Keep folder structure", f in keepFolders) { toggleKeep(f) }
-                    Spacer(Modifier.width(6.dp))
-                    Pill("Keep main folder only", f in groupFolders) { toggleGroup(f) }
-                    TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
-                Pill("Add folder") { folderPicker.launch(null) }
-                Pill("Rescan") { rescan() }
-            }
-            Text("Network", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
-            Text("Folders and files added from computers on your network, with the same two choices: keep their folders, or one library folder named after each.", color = dim, fontSize = 13.sp)
-            netSources.filter { (it.key in privFolders) == privateView }.forEach { src ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(src.label(netServers), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!src.file) {
-                        Pill("Keep folder structure", src.keep) { setNetFolders(src, !src.keep, false) }
-                        Spacer(Modifier.width(6.dp))
-                        Pill("Keep main folder only", src.key in groupFolders) { setNetFolders(src, false, src.key !in groupFolders) }
-                    }
-                    TextButton(onClick = { removeSource(src) }) { Text("Remove") }
-                }
-            }
-            if (netServers.isNotEmpty()) Text("Computers: " + netServers.values.joinToString(", ") { it.label } + ". Manage them on the network page.", color = dim, fontSize = 13.sp)
-            Row(Modifier.padding(vertical = 6.dp)) { Pill("Open the network page") { page = "network" } }
-            if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${hidden.size} removed from the library", Modifier.weight(1f))
-                Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
-            }
-            Text("Pinch and hold a title in the library to select it, then remove it from the list. The file itself is never touched.", color = dim, fontSize = 13.sp)
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
             Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
             // default languages: picked automatically from the language each track is labelled with
-            Text("Default audio", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
-            Text("The audio track picked when a disc or file starts. A choice you make during playback still wins for that title.", color = dim, fontSize = 13.sp)
-            (listOf("" to "File's own", "device" to "This device") + Lang.choices).chunked(5).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) { row.forEach { (code, n) -> Pill(n, s.prefAudio == code) { applySettings(s.copy(prefAudio = code)) } } }
-            }
-            Text("Default subtitles", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
-            Text("Subtitles turned on when a disc or file starts, if it has them in this language (in the file, or a subtitle file named like movie.en.srt).", color = dim, fontSize = 13.sp)
-            (listOf("" to "Off", "device" to "This device") + Lang.choices).chunked(5).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) { row.forEach { (code, n) -> Pill(n, s.prefSub == code) { applySettings(s.copy(prefSub = code)) } } }
-            }
+            Choice("Default audio", "The audio track picked when a disc or file starts. A choice you make during playback still wins for that title.",
+                listOf("" to "File's own", "device" to "This device") + Lang.choices, s.prefAudio) { applySettings(settings.copy(prefAudio = it)) }
+            Choice("Default subtitles", "Turned on when a disc or file starts, if it has them in this language (in the file, or a subtitle file named like movie.en.srt).",
+                listOf("" to "Off", "device" to "This device") + Lang.choices, s.prefSub) { applySettings(settings.copy(prefSub = it)) }
             Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
             StyleNames.withIndex().chunked(4).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
@@ -2172,6 +2159,44 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             Text("Auto starts on one thread and moves to several if the picture stalls.", color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(20.dp))
+            // where the library comes from: set up once, so it lives at the bottom, below the everyday settings
+            Text("Folders", fontSize = 16.sp, modifier = Modifier.padding(top = 18.dp))
+            Text("Every .iso and video file in these folders (and their subfolders) shows up in the library. \"Keep folder structure\" keeps their folders; \"Keep main folder only\" puts every movie from it, from all its subfolders, in one folder named after it.", color = dim, fontSize = 13.sp)
+            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
+            folders.filter { (it in privFolders) == privateView }.forEach { f ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Pill("Keep folder structure", f in keepFolders) { toggleKeep(f) }
+                    Spacer(Modifier.width(6.dp))
+                    Pill("Keep main folder only", f in groupFolders) { toggleGroup(f) }
+                    TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                Pill("Add folder") { folderPicker.launch(null) }
+                Pill("Rescan") { rescan() }
+            }
+            Text("Network", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("Folders and files added from computers on your network, with the same two choices: keep their folders, or one library folder named after each.", color = dim, fontSize = 13.sp)
+            netSources.filter { (it.key in privFolders) == privateView }.forEach { src ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(src.label(netServers), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!src.file) {
+                        Pill("Keep folder structure", src.keep) { setNetFolders(src, !src.keep, false) }
+                        Spacer(Modifier.width(6.dp))
+                        Pill("Keep main folder only", src.key in groupFolders) { setNetFolders(src, false, src.key !in groupFolders) }
+                    }
+                    TextButton(onClick = { removeSource(src) }) { Text("Remove") }
+                }
+            }
+            if (netServers.isNotEmpty()) Text("Computers: " + netServers.values.joinToString(", ") { it.label } + ". Manage them on the network page.", color = dim, fontSize = 13.sp)
+            Row(Modifier.padding(vertical = 6.dp)) { Pill("Open the network page") { page = "network" } }
+            if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("${hidden.size} removed from the library", Modifier.weight(1f))
+                Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
+            }
+            Text("Pinch and hold a title in the library to select it, then remove it from the list. The file itself is never touched.", color = dim, fontSize = 13.sp)
+            Spacer(Modifier.height(16.dp))
             Toggle("Check for updates", "Now and then, ask GitHub whether there's a newer ISO Player and offer it in the library. Nothing about you or your library is sent. Android asks before installing.", s.autoUpdate) { applySettings(s.copy(autoUpdate = it)) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Pill(if (updateState == "checking") "Checking…" else "Check now") { checkForUpdate(true) }
