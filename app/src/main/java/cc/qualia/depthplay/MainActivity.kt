@@ -2152,6 +2152,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(Ic.back, "Back", below = true) { page = "library" }
                 Spacer(Modifier.width(14.dp)); Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.weight(1f))
+                // the version, with a quick update button: checks, or installs when a newer one was found
+                val r = update
+                Text("ISO Player $VERSION" + (r?.let { "  ·  ${it.version} is out" } ?: ""), color = if (r != null) skin.fill else dim, fontSize = 13.sp)
+                Spacer(Modifier.width(8.dp))
+                val busyUpdate = updateState == "checking" || updateState.startsWith("downloading") || updateState == "installing"
+                if (busyUpdate) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                else IconBtn(Ic.update, if (r != null) "Update to ${r.version}" else "Check for updates", 40.dp, if (r != null) ON else NORMAL, below = true) { if (r != null) installUpdate() else checkForUpdate(true) }
             }
             Spacer(Modifier.height(12.dp))
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }

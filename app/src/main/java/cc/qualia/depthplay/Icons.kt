@@ -43,5 +43,6 @@ object Ic {
     val folder = make("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5")
     val back = make("M15 5l-7 7 7 7")
     val search = make("M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.5 15.5L20 20")
+    val update = make("M20 12a8 8 0 1 1-2.34-5.66M20 4v4.5h-4.5M12 8v6M9.5 11.5L12 14l2.5-2.5")
     val filter = make("M4 5h16l-6 7.5V19l-4-2v-4.5z")
 }
