@@ -95,6 +95,10 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - The time, battery and end time on the controls, a sort menu with Recently added and Recently released, 3D & VR only per tab, Look for new files on Plex, a calmer Terminal theme, What's new in Settings, a quicker start
 
+## Done in 0.14.2
+
+- Dolby Vision 3D (profile 20, MV-HEVC) in 3D with its real colours: the two-layer stream is folded into one plain HEVC stream so the hardware decoder hands back both eyes, and the app applies the Dolby Vision metadata to each. MP4s that keep their subtitles at the start of the file no longer stall over the network. Processor and graphics load in the stats, and the picture rows tidied. A file's place is kept for every file, not only the last twelve.
+
 ## Next
 
 - **Downloads and offline.** Download a film, a season or a show from Plex (or copy one from a share) to the headset, into a plain Movies/ISO Player folder named the way media apps expect. A downloaded title stays the same title: it keeps its place on the Plex tab and in Continue watching, plays from the headset when there's no network, and its resume point and watched mark go back to Plex once it can reach the server.

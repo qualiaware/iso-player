@@ -79,7 +79,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.14.1"
+private const val VERSION = "0.14.2"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -272,6 +272,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     // Dolby Vision profile 5: no decoder here takes it, so the HEVC decoder gives the raw picture and the app's renderer
     // puts the colours right with each frame's metadata (DvTap + DoviGl)
     private var vidDv5 = false
+    /** The video is a Dolby Vision 3D track folded into plain HEVC (see Fold): the eyes come one after the other. */
+    private var vidFold = false
     private var vidPeak = 1000f
     private var picProblem by mutableStateOf<String?>(null)
     private var audFmt: androidx.media3.common.Format? = null
@@ -319,6 +321,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var fileStart = 0L
     // the last perf sample (time, share bytes, share wait, frames shown, frames dropped) and what it worked out for the network
     private var perf = LongArray(5); private var netLine = ""
+    private var cpuMs = 0L; private var loadLine = ""
     private var langDone = false
     // the cutout, kept with each video
     private var fileKey by mutableStateOf(KeyOpts())
@@ -517,7 +520,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 fileName = file
                 disc = result; discUri = uri
                 discName = if (result.name.isNotBlank() && result.name.any { it.isLowerCase() }) result.name else file.ifBlank { result.name.ifBlank { "Disc image" } }
-                val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() }
+                val r = resume ?: store.place(uri.toString())
                 resumeInfo = r?.takeIf { it.title in result.titles.indices && it.positionMs > 0 }
                 if (autoPlay) {
                     val t = result.titles.getOrNull(r?.title ?: result.main) ?: result.titles[result.main.coerceIn(0, result.titles.size - 1)]
@@ -1556,7 +1559,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         var mode = when (l) {
             2, 3, 7 -> SurfaceEntity.StereoMode.SIDE_BY_SIDE
             4, 5, 8 -> SurfaceEntity.StereoMode.TOP_BOTTOM
-            6 -> if (fileSwap != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
+            6 -> if (vidFold) SurfaceEntity.StereoMode.SIDE_BY_SIDE else if (fileSwap != (settings.curve >= 0.02f && xr.meshCurves)) SurfaceEntity.StereoMode.MULTIVIEW_RIGHT_PRIMARY else SurfaceEntity.StereoMode.MULTIVIEW_LEFT_PRIMARY
             else -> SurfaceEntity.StereoMode.MONO
         }
         xr.appPicture = vidW > 0 && l != 6 && ((fileKey.mode != 0) || settings.fileRenderer == 2)
@@ -1567,17 +1570,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         // a cutout needs the app's own renderer too: it's the one that can turn the backdrop black (clear on the glasses)
         val keying = fileKey.mode != 0 && l != 6
         xr.cutout = keying
-        xr.appPicture = vidW > 0 && l != 6 && (keying || settings.fileRenderer == 2)
-        val app = vidW > 0 && l != 6 && (keying || vidDv5 || when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || fileSwap)) })
+        xr.appPicture = vidW > 0 && (vidFold || (l != 6 && (keying || settings.fileRenderer == 2)))
+        val app = vidW > 0 && (vidFold || l != 6) && (vidFold || keying || vidDv5 || when (settings.fileRenderer) { 1 -> false; 2 -> true; else -> l == 9 || (packed && (custom || fileSwap)) })
         var px: androidx.xr.runtime.math.IntSize2d? = null
         if (app) {
             val g = gl ?: FileGl().takeIf { it.start() }?.also { gl = it }
             if (g != null) {
-                val two = packed || l == 9
-                val ew = (if (l == 2 || l == 3 || l == 7) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (l == 4 || l == 5 || l == 8) vidH / 2 else vidH).coerceIn(16, 4096)
-                g.packing = when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
+                // a folded track's eyes are whole pictures of their own: both are shown when the layout is 3D, the left one otherwise
+                val two = if (vidFold) l == 6 else packed || l == 9
+                val ew = (if (!vidFold && (l == 2 || l == 3 || l == 7)) vidW / 2 else vidW).coerceIn(16, 4096); val eh = (if (!vidFold && (l == 4 || l == 5 || l == 8)) vidH / 2 else vidH).coerceIn(16, 4096)
+                g.packing = if (vidFold) 0 else when (l) { 2, 3, 7 -> 1; 4, 5, 8 -> 2; 9 -> 3; else -> 0 }
+                g.seq = vidFold
                 pushKey(g)
-                g.dv = if (vidDv5 && l != 9) 1 else 0
+                g.dv = if (vidFold || (vidDv5 && l != 9)) 1 else 0
                 g.peakNits = vidPeak
                 if (g.dv != 0 && g.dvProblem.isNotEmpty()) picProblem = "Dolby Vision colours can't be shown here (${g.dvProblem}): the picture will look purple and green."
                 g.twoEyes = two; g.swap = two && (fileSwap != custom); g.brightness = settings.brightness; g.anaType = settings.anaType; g.anaMode = anaShader(); g.anaShift = settings.anaShift / 100f; g.srcW = vidW.coerceAtLeast(16); g.srcH = vidH.coerceAtLeast(16)
@@ -1605,7 +1610,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         resetNextUp()
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-        val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
+        val r = resume ?: store.place(uri.toString(), name)
         if (playingTitle == null) xr.rememberHome()
         // opening a file that was removed from the library puts it back
         if (uri.toString() in hidden) { hidden = hidden - uri.toString(); store.putSet("hidden", hidden) }
@@ -1619,7 +1624,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val web = src.scheme == "http" || src.scheme == "https"
             val source: androidx.media3.datasource.DataSource.Factory = if (net) Net.Factory() else androidx.media3.datasource.DefaultDataSource.Factory(this@MainActivity)
             val mp4 = listOf(".mp4", ".m4v", ".mov").any { name.endsWith(it, true) }
-            setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(if (mp4) StereoFixDataSource.Factory(source) else source, ThreeDExtractors()))
+            setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(if (mp4) StereoFixDataSource.Factory(if (web && !converting) StickySource.Factory(source) else source) else source, ThreeDExtractors(fold = settings.fileRenderer != 1)))
             if (net || web) {
                 // a bigger buffer (in bytes) for a share: the default 144 MB is under 5 s of an 8K VR180 file at 240 Mb/s,
                 // too little to ride out a Wi-Fi dip. Fits in the large heap the manifest asks for.
@@ -1628,7 +1633,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }.build()
         exo = p; discUri = uri; fileName = name; discName = name
         fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
-        vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(5); netLine = ""
+        vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidFold = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(5); netLine = ""
         fileKey = KeyOpts.load(store.map("keyOpts")[uri.toString()]); picking = false; xr.onPickTap = null
         // the 3D layout and eye order picked for this file last time
         store.map("fileOpts")[uri.toString()]?.split(',').let { o -> fileLayout = o?.getOrNull(0)?.toIntOrNull() ?: 0; fileSwap = o?.getOrNull(1) == "1" }
@@ -1647,10 +1652,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         if (g.type == C.TRACK_TYPE_VIDEO && (((f.sampleMimeType ?: "") + (f.codecs ?: "")).contains("mv-hevc", true) || Regex("dv[a-z0-9]{2}\\.0?20\\b").containsMatchIn(f.codecs ?: ""))) vidMv = true
                         if (g.type == C.TRACK_TYPE_VIDEO && g.isTrackSelected(i)) {
                             vidDv5 = f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION && Regex("dv[h][e1]\\.0?5\\b").containsMatchIn(f.codecs ?: "")
-                            if (vidDv5 != DvTap.active) DvTap.reset(vidDv5)
+                            vidFold = f.label == FOLD_LABEL
+                            if (vidFold) vidMv = true
+                            if ((vidDv5 || vidFold) != DvTap.active) DvTap.reset(vidDv5 || vidFold)
                             vidPeak = hdrPeak(f)
                             // profile 5 goes to the app's renderer from its first frame (the size would otherwise only come with that frame)
-                            if (vidDv5 && vidW == 0 && f.width > 0) { vidW = (f.width * f.pixelWidthHeightRatio).toInt(); vidH = f.height }
+                            if ((vidDv5 || vidFold) && vidW == 0 && f.width > 0) { vidW = (f.width * f.pixelWidthHeightRatio).toInt(); vidH = f.height }
                         }
                         if (g.type == C.TRACK_TYPE_AUDIO) {
                             au.add(g.mediaTrackGroup to i)
@@ -1880,6 +1887,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (converting) { val sess = Plex.convertSession; lifecycleScope.launch(Dispatchers.IO) { Plex.stopConvert(sess) } }
         converting = false; convOffset = 0; resetNextUp()
         exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
+        StickySource.releaseAll()
         gl?.release(); gl = null; fileApp = false; domeMoved = false
         xr.cutout = false; xr.onPickTap = null; picking = false; pendingSeek = null
         if (engine != 0L) { Native.setPlaying(engine, false); Native.setSurfaces(engine, null) }
@@ -4493,6 +4501,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun hdrKind(f: androidx.media3.common.Format): String {
         val m = (f.sampleMimeType ?: "") + " " + (f.codecs ?: "")
         return when {
+            f.label == FOLD_LABEL -> "Dolby Vision profile 20 (3D, both eyes)"
             m.contains("dolby-vision", true) || Regex("dv[ha][e1v]|dav1").containsMatchIn(m) -> {
                 val p = Regex("dv[ha][e1v]\\.(\\d+)").find(f.codecs ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: Regex("dav1\\.(\\d+)").find(f.codecs ?: "")?.groupValues?.get(1)?.toIntOrNull()
                 "Dolby Vision" + (p?.let { " profile $it" + when (it) { 5 -> " (not HDR10 compatible)"; 8 -> " (HDR10 compatible)"; 7 -> " (two layers, HDR10 compatible)"; 4 -> " (SDR compatible)"; 10 -> " (AV1)"; else -> "" } } ?: "")
@@ -4612,8 +4621,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val dt = (v[0] - p[0]) / 1e9
         val mbs = (v[1] - p[1]) / dt / 1e6; val wait = (v[2] - p[2]) / 1e9 / dt * 100
         val net = Net.isNet(discUri ?: Uri.EMPTY)
+        // how hard the player is working: this app's processor time (the hardware video decoder runs outside the app and isn't
+        // in it), and the graphics chip's load for the whole headset where the system lets an app read it
+        val cpu = android.os.Process.getElapsedCpuTime(); val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val cpuPct = (cpu - cpuMs) / (dt * 1000) * 100; cpuMs = cpu
+        val gpuPct = try { java.io.File("/sys/class/kgsl/kgsl-3d0/gpubusy").readText().trim().split(Regex("\\s+")).let { val b = it[0].toDouble(); val t = it[1].toDouble(); if (t > 0) b / t * 100 else null } } catch (e: Exception) { null }
+        loadLine = "app CPU %.0f%% of one core (%.0f%% of all %d)".format(cpuPct, cpuPct / cores, cores) + (gpuPct?.let { " · GPU %.0f%% busy (whole headset)".format(it) } ?: "")
         if (net) netLine = "%.1f MB/s from the share · the reader waited on it %.0f%% of the time".format(mbs, wait.coerceAtMost(100.0))
-        android.util.Log.i("isoplayer", "perf: %.1f fps shown, %d dropped, buffer %.1f s, %s, playing %b, state %d, renderer %s".format(
+        android.util.Log.i("isoplayer", "perf: %.1f fps shown, %d dropped, buffer %.1f s, %s, playing %b, state %d, renderer %s, ${loadLine.replace("%", "%%")}".format(
             (v[3] - p[3]) / dt, v[4] - p[4], (x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f,
             if (net) "net %.1f MB/s, waited %.0f%%".format(mbs, wait) else "local", x.isPlaying, x.playbackState, if (gl != null) "app" else "system"))
     }
@@ -4629,15 +4644,20 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val dv = kind.startsWith("Dolby Vision")
             rows.add("Decoder" to vidDecoder.ifEmpty { "starting…" } + if (dv) (if (appDvDecoders.isEmpty()) " · no Dolby Vision decoder for apps here" else if (vidDecoder in appDvDecoders) " (Dolby Vision)" else if (vidDecoder.isEmpty()) "" else " · plays the base layer (the Dolby Vision decoder, " + appDvDecoders.joinToString() + ", doesn't take this profile)") else "")
             val g = gl
-            rows.add("Picture" to when {
-                picProblem != null -> picProblem!!
-                g != null && g.dv == 1 -> "app renderer · Dolby Vision applied from each frame's metadata (${DvTap.matched} frames) · " + g.dvStatus.ifEmpty { "starting…" }
-                g != null -> "app renderer" + (if (fileKey.mode != 0) " · cutout on" else "") + " · ${g.frames} frames" + (if (g.error.isNotEmpty()) " · " + g.error else "") + if (kind != "SDR") " · $kind shown as SDR, not tone mapped" else ""
-                kind != "SDR" -> "system renderer · the system tone maps $kind for the display"
-                else -> "system renderer"
-            })
+            // the picture's path in short rows: who draws it, how the eyes get there, the colour, the brightness, the output
+            if (picProblem != null) rows.add("Picture" to picProblem!!)
+            rows.add("Renderer" to if (g != null) "App" + (if (fileKey.mode != 0) " · cutout on" else "") + (if (g.error.isNotEmpty()) " · " + g.error else "") else "System")
+            if (g != null && g.seq) rows.add("Eyes" to "both decoded from one folded stream · %,d pairs".format(g.pairs) + (if (g.lonelyLefts > 0) " · ${g.lonelyLefts} left alone" else ""))
+            if (g != null && g.dv == 1) {
+                rows.add("Colour" to "Dolby Vision, from each picture's metadata · %,d matched".format(DvTap.matched) + (if (DvTap.missed > 0) " · %,d not matched".format(DvTap.missed) else ""))
+                val st = g.dvStatus.ifEmpty { "starting…" }
+                rows.add("Brightness" to st.substringBeforeLast(" · "))
+                if (st.contains(" · ")) rows.add("Output" to st.substringAfterLast(" · "))
+            } else if (g != null) { if (kind != "SDR") rows.add("Brightness" to "$kind shown as SDR, not tone mapped") }
+            else if (kind != "SDR") rows.add("Brightness" to "the system tone maps $kind for the display")
         }
         exo?.videoDecoderCounters?.let { c -> c.ensureUpdated(); rows.add("Playback" to "%,d frames shown · %,d dropped · %,d skipped".format(c.renderedOutputBufferCount, c.droppedBufferCount, c.skippedOutputBufferCount)) }
+        if (loadLine.isNotEmpty()) rows.add("Load" to loadLine)
         exo?.let { x -> rows.add("Buffer" to "%.1f s ahead".format((x.bufferedPosition - x.currentPosition).coerceAtLeast(0) / 1000f) + (if (Net.isNet(discUri ?: Uri.EMPTY)) " · over the network" + (if (netLine.isNotEmpty()) " · $netLine" else "") else "") + (if (!x.isCurrentMediaItemSeekable) " · seek index not read yet" else "")) }
         rows.add("3D" to fileInfo)
         rows.addAll(audioRows())
