@@ -389,10 +389,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (final) { if (following) rememberHud(); persist(); xr.placeControls(controlsShown, drawerOpen) }
     }
 
-    // The system draws its own pointer over the picture, so the app's is only drawn when asked for in Settings.
-    override fun onCursor(u: Float, v: Float, on: Boolean) { if (engine != 0L) Native.setCursor(engine, u, v, on && !locked && settings.appPointer) }
+    // Android XR draws its own pointer over the picture, so the app's own (drawn into disc pictures) stays hidden.
+    override fun onCursor(u: Float, v: Float, on: Boolean) { if (engine != 0L) Native.setCursor(engine, u, v, false) }
 
-    override fun onUnlocked() { locked = false; controlsShown = true; if (xr.domeMode && settings.vrBarAtGaze) xr.controlsToGaze(); xr.placeControls(true, drawerOpen) }
+    override fun onUnlocked() { locked = false; controlsShown = true; if (xr.domeMode) xr.controlsToGaze(); xr.placeControls(true, drawerOpen) }
 
     // ------------------------------------------------------------ disc handling
 
@@ -1196,7 +1196,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun toggleControls() {
         if (playingTitle == null) return
         controlsShown = !controlsShown
-        if (controlsShown && xr.domeMode && settings.vrBarAtGaze) xr.controlsToGaze()
+        if (controlsShown && xr.domeMode) xr.controlsToGaze()      // VR: the controls come up where you're looking
         xr.placeControls(controlsShown, drawerOpen)
     }
 
@@ -2180,9 +2180,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "VR video: pinch and drag to turn it, two hands apart or together to zoom",
                     "VR video: tap to bring the controls up just under where you're looking").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
-            Toggle("VR controls where you look", "In VR videos, the controls come up just under wherever you're looking when you tap. Off: they stay at the front of the video.", s.vrBarAtGaze) { applySettings(s.copy(vrBarAtGaze = it)) }
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
-            Toggle("Draw the app's own pointer on discs", "The system already draws its pointer over the picture. On: the app draws its own too, inside the disc picture.", s.appPointer) { applySettings(s.copy(appPointer = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Video file renderer", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
