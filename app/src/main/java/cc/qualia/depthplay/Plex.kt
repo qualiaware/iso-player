@@ -53,6 +53,11 @@ object Plex {
     @Volatile private var base: String? = null          // the address of the chosen server that answered
     @Volatile private var baseOk = 0L                   // when it last answered
 
+    /** The server couldn't be reached on any of its addresses (no network, or it's off). */
+    class Unreachable(msg: String) : IllegalStateException(msg)
+
+    val loaded: Boolean get() = ::p.isInitialized
+
     fun load(ctx: Context, appVersion: String) {
         p = ctx.getSharedPreferences("plex", Context.MODE_PRIVATE)
         version = appVersion
@@ -221,7 +226,7 @@ object Plex {
         }
         base?.let { b -> if (urls.contains(b) && (System.currentTimeMillis() - baseOk < 60_000 || answers(b, s.token))) { baseOk = System.currentTimeMillis(); return b } }
         for (u in urls) if (answers(u, s.token)) { base = u; baseOk = System.currentTimeMillis(); p.edit().putString("base", u).apply(); return u }
-        throw IllegalStateException(when (connectMode) {
+        throw Unreachable(when (connectMode) {
             2 -> "Couldn't reach ${s.name} at ${fullAddress().ifEmpty { "the address in Settings › Plex (none typed yet)" }}."
             1 -> "Couldn't reach ${s.name} on this network. Settings › Plex can let it try from away too."
             else -> "Couldn't reach ${s.name}. Is it on, and on this network?" })
@@ -353,7 +358,27 @@ object Plex {
         try {
             val b = connect()
             call("$b/:/timeline?ratingKey=${t.rk}&key=${enc("/library/metadata/${t.rk}")}&state=$state&time=$timeMs&duration=$durationMs&playbackTime=$timeMs", tok = server!!.token, timeout = 5000)
-        } catch (e: Exception) { android.util.Log.i("isoplayer", "plex timeline: ${e.message}") }
+            if (state == "stopped") owe(uri, false)
+        } catch (e: Exception) { android.util.Log.i("isoplayer", "plex timeline: ${e.message}"); if (state == "stopped") owe(uri, true) }
+    }
+
+    /**
+     * Titles whose resume point or watched mark changed while the server couldn't be told (watching a download offline).
+     * They're sent with the next sync: see [settle].
+     */
+    fun owed(): Set<String> = if (loaded) p.getStringSet("owed", emptySet())?.toSet() ?: emptySet() else emptySet()
+    @Synchronized private fun owe(uri: String, on: Boolean) {
+        val s = owed(); if ((uri in s) == on) return
+        p.edit().putStringSet("owed", if (on) s + uri else s - uri).apply()
+    }
+
+    /** Sends what [owed] holds: [local] gives each title's resume point, length and watched mark as kept on the headset. */
+    fun settle(local: (String) -> Triple<Long, Long, Boolean>?) {
+        if (!sync) return
+        for (u in owed()) {
+            val (pos, dur, watched) = local(u) ?: run { owe(u, false); null } ?: continue
+            when { watched -> scrobble(u); pos > 0 -> timeline(u, "stopped", pos, dur); else -> unscrobble(u) }
+        }
     }
 
     /**
@@ -496,6 +521,22 @@ object Plex {
             "&X-Plex-Version=${enc(version)}&X-Plex-Platform=Android&X-Plex-Device=${enc("Android XR")}&X-Plex-Token=${enc(server!!.token)}")
     }
 
+    /**
+     * The address of a title converted by Plex as one Matroska file, for downloading at a lower quality. It comes as Plex
+     * makes it, so it can't pick up in the middle: an interrupted one starts again. One picture only, like any converted
+     * stream (MVC and MV-HEVC lose their second eye; side by side and over-under keep both, being one picture).
+     */
+    fun downloadConvertUrl(uri: String, kbps: Int): Uri? {
+        val t = titleOf(uri) ?: return null
+        val b = try { connect() } catch (e: Exception) { return null }
+        val s = java.util.UUID.randomUUID().toString()
+        val res = if (kbps >= 8000) "1920x1080" else "1280x720"
+        return Uri.parse("$b/video/:/transcode/universal/start.mkv?path=${enc("/library/metadata/${t.rk}")}&mediaIndex=0&partIndex=0&protocol=http&container=mkv&fastSeek=0" +
+            "&directPlay=0&directStream=1&directStreamAudio=1&subtitles=none&location=${if (atHome) "lan" else "wan"}&maxVideoBitrate=$kbps&videoResolution=$res&videoQuality=100&offset=0" +
+            "&session=$s&X-Plex-Session-Identifier=$s&X-Plex-Client-Identifier=${enc(p.getString("client", "") ?: "")}&X-Plex-Product=${enc(PRODUCT)}" +
+            "&X-Plex-Version=${enc(version)}&X-Plex-Platform=Android&X-Plex-Device=${enc("Android XR")}&X-Plex-Token=${enc(server!!.token)}")
+    }
+
     /** Tells the server to stop converting (it would otherwise go on for a while). */
     fun stopConvert(session: String? = convertSession) {
         val s = session ?: return
@@ -516,8 +557,11 @@ object Plex {
         } catch (e: Exception) { emptyList() }
     }
 
-    /** The subtitle files the server keeps next to a title (text ones: SRT, ASS, VTT), fetched into [dir]: label and file. */
-    fun subtitleFiles(uri: String, dir: java.io.File): List<Pair<String, java.io.File>> {
+    /** A subtitle file fetched from the server: what it's called in the player, the file, its language code ("en") and whether it's forced. */
+    data class Sub(val label: String, val file: java.io.File, val lang: String, val forced: Boolean)
+
+    /** The subtitle files the server keeps next to a title (text ones: SRT, ASS, VTT), fetched into [dir]. */
+    fun subtitleFiles(uri: String, dir: java.io.File): List<Sub> {
         if (!useSubs) return emptyList()
         val t = titleOf(uri) ?: return emptyList()
         return try {
@@ -531,7 +575,8 @@ object Plex {
                     val ext = when (st.optString("codec").lowercase()) { "ass" -> "ass"; "ssa" -> "ssa"; "vtt", "webvtt" -> "vtt"; else -> "srt" }
                     val f = java.io.File(dir, "plex-${t.rk}-${st.optString("id")}.$ext")
                     try { if (!f.exists()) f.writeBytes(fetch("$b${st.optString("key")}?X-Plex-Token=${enc(tok)}")) } catch (e: Exception) { return@mapNotNull null }
-                    (st.optString("displayTitle").ifBlank { st.optString("language").ifBlank { "Subtitles" } } + " (Plex)") to f
+                    Sub(st.optString("displayTitle").ifBlank { st.optString("language").ifBlank { "Subtitles" } } + " (Plex)", f,
+                        st.optString("languageTag").ifBlank { st.optString("languageCode") }.take(8), st.optInt("forced") == 1 || st.optBoolean("forced"))
                 }
         } catch (e: Exception) { emptyList() }
     }
@@ -539,15 +584,15 @@ object Plex {
     /** Marks a title not watched on the server, which also takes it off Plex's Continue watching. */
     fun unscrobble(uri: String) {
         val t = titleOf(uri) ?: return
-        try { val b = connect(); call("$b/:/unscrobble?identifier=com.plexapp.plugins.library&key=${t.rk}", tok = server!!.token, timeout = 5000) }
-        catch (e: Exception) { android.util.Log.i("isoplayer", "plex unscrobble: ${e.message}") }
+        try { val b = connect(); call("$b/:/unscrobble?identifier=com.plexapp.plugins.library&key=${t.rk}", tok = server!!.token, timeout = 5000); owe(uri, false) }
+        catch (e: Exception) { android.util.Log.i("isoplayer", "plex unscrobble: ${e.message}"); owe(uri, true) }
     }
 
     /** Marks a title watched on the server. */
     fun scrobble(uri: String) {
         if (!sync) return
         val t = titleOf(uri) ?: return
-        try { val b = connect(); call("$b/:/scrobble?identifier=com.plexapp.plugins.library&key=${t.rk}", tok = server!!.token, timeout = 5000) }
-        catch (e: Exception) { android.util.Log.i("isoplayer", "plex scrobble: ${e.message}") }
+        try { val b = connect(); call("$b/:/scrobble?identifier=com.plexapp.plugins.library&key=${t.rk}", tok = server!!.token, timeout = 5000); owe(uri, false) }
+        catch (e: Exception) { android.util.Log.i("isoplayer", "plex scrobble: ${e.message}"); owe(uri, true) }
     }
 }

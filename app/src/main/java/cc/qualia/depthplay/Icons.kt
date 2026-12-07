@@ -47,5 +47,6 @@ object Ic {
     val sortDown = make("M12 4v16M6 14l6 6 6-6")
     val sortUp = make("M12 20V4M6 10l6-6 6 6")
     val chevronDown = make("M7 10l5 5 5-5")
+    val download = make("M12 4v11M7 10.5l5 5 5-5M5 20h14")
     val filter = make("M4 5h16l-6 7.5V19l-4-2v-4.5z")
 }

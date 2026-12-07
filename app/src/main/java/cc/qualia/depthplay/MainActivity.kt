@@ -40,6 +40,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.draw.drawBehind
@@ -198,6 +199,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var plexTick by mutableStateOf(0)                         // bumped when Plex's list changes
     private var plexBusy by mutableStateOf(false)
     private var plexErr by mutableStateOf<String?>(null)
+    private var netDown by mutableStateOf(false)                      // the headset has no network at all
+    /** Offline mode: on by hand, or by itself with no network. Only what's on the headset (and downloads) shows and plays. */
+    private val offlineNow: Boolean get() = settings.offlineMode || netDown
+    private var plexOffline by mutableStateOf(false)                  // the Plex server couldn't be reached on the last sync: the Plex tab shows what's downloaded
     private var plexScanning by mutableStateOf(false)                 // the server is looking through its folders for new files
     private var plexPin by mutableStateOf<Plex.Pin?>(null)             // the code shown while linking an account
     private var plexSection by mutableStateOf("")                     // one Plex library picked on the Plex tab ("" all of them)
@@ -332,7 +337,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
-        Plex.load(this, VERSION); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
+        Plex.load(this, VERSION); Downloads.load(this); watchNetwork(); addedAt = store.map("added").mapValues { it.value.toLongOrNull() ?: 0L }; progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
         keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
         userFolders = store.set("userFolders"); userDir = store.map("userDir")
@@ -376,6 +381,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             withContext(Dispatchers.IO) { Plex.loadTitles() }
             withContext(Dispatchers.Default) { warmNames(Plex.titles.map { t -> Item(Plex.uriOf(t), t.name, null) } + recents.map { r -> Item(r.uri, r.name, r, userDir[r.uri] ?: "") }) }
             plexReady = true; plexTick++
+            withContext(Dispatchers.IO) { Downloads.checkPlaces(this@MainActivity) }
+            Downloads.halted = offlineNow
+            Downloads.start(this@MainActivity)
             if (Plex.linked) plexRefresh(false)
         }
         backfillLengths()
@@ -482,14 +490,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (privateView && uri.toString() !in shelf) { shelf = shelf + uri.toString(); store.putSet("private", shelf) }
         val nm = displayName(uri)
         if (Plex.isPlex(uri)) { closeDisc(); message = null; startPlex(uri, nm, resume); return }
-        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && (contentResolver.getType(uri) ?: "").startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
+        // a share file copied to the headset plays from the copy (it's still the share's entry: resume points and all)
+        val copy = if (Net.isNet(uri)) Downloads.localUri(uri.toString()) else null
+        if (Net.isNet(uri) && copy == null && offlineNow) { message = "You're offline, and this one isn't on the headset. Downloaded titles play."; return }
+        if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && (contentResolver.getType(uri) ?: "").startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume, copy ?: uri); return }
         closeDisc()
         busy = true; message = null; page = "library"
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
                     try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-                    val pfd = try { openFd(uri) } catch (e: Exception) { return@withContext if (Net.isNet(uri)) "Couldn't open that over the network: " + Net.plain(e) else if (e is java.io.FileNotFoundException) "Can't find that disc image any more. It may have been moved, renamed or deleted, or its drive isn't connected." else "Could not open that file." } ?: return@withContext "Could not open that file."
+                    val pfd = try { openFd(copy ?: uri) } catch (e: Exception) { return@withContext if (Net.isNet(uri)) "Couldn't open that over the network: " + Net.plain(e) else if (e is java.io.FileNotFoundException) "Can't find that disc image any more. It may have been moved, renamed or deleted, or its drive isn't connected." else "Could not open that file." } ?: return@withContext "Could not open that file."
                     val h = Native.create()
                     if (!Native.open(h, pfd.detachFd(), cacheDir.absolutePath)) {
                         val err = Native.error(h); Native.destroy(h); return@withContext err.ifBlank { "Could not read this image." }
@@ -549,7 +560,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             scanDirs = dirs.toMap()
             noteAdded(scanned.map { it.first }, dates, seeding, false)
             // network sources are slower, so local files show first and the network ones are added as they answer
-            val srcs = Net.sources
+            val srcs = if (offlineNow) emptyList() else Net.sources
             if (srcs.isNotEmpty()) {
                 netBusy = true
                 val found = withContext(Dispatchers.IO) {
@@ -701,20 +712,214 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** Reads the libraries and their titles again (and the server list with [all]), then brings in Plex's resume points. */
     private var plexAgain = false
     private fun plexRefresh(all: Boolean = true) {
-        if (!Plex.linked) return
+        if (!Plex.linked || offlineNow) return
         if (plexBusy) { plexAgain = true; return }
         plexBusy = true; plexErr = null
         lifecycleScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     if (all || Plex.servers.isEmpty()) Plex.refreshServers()
-                    if (Plex.server != null) { Plex.refreshSections(); Plex.refreshTitles() }
+                    if (Plex.server != null) {
+                        Plex.connect()
+                        val pr = progress
+                        Plex.settle { u -> pr[u]?.let { Triple(it.pos, it.dur, it.watched) } }   // watched offline: tell the server first
+                        Plex.refreshSections(); Plex.refreshTitles()
+                    }
                 }
+                plexOffline = false
                 mergePlexProgress()
-            } catch (e: Exception) { plexErr = e.message ?: e.javaClass.simpleName }
+            } catch (e: Exception) {
+                plexOffline = e is Plex.Unreachable || e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException
+                plexErr = if (plexOffline) "Can't reach the Plex server" + (if (Downloads.list.any { it.done }) " · showing what's downloaded" else "") else e.message ?: e.javaClass.simpleName
+            }
             plexBusy = false; plexTick++
             fetchCovers(); probePlex()
             if (plexAgain) { plexAgain = false; plexRefresh(false) }
+        }
+    }
+
+    // ---- offline mode
+
+    /** Offline mode comes on by itself when the headset loses its network, and goes off when it's back. */
+    private fun watchNetwork() {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        netDown = cm.activeNetwork == null
+        cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: android.net.Network) { runOnUiThread { if (netDown) { netDown = false; offlineChanged() } } }
+            override fun onLost(n: android.net.Network) {
+                lifecycleScope.launch { delay(1500); if (cm.activeNetwork == null && !netDown) { netDown = true; offlineChanged() } }
+            }
+        })
+    }
+
+    /** After offline mode turns on or off: downloads wait or carry on, and Plex syncs again once it's back. */
+    private fun offlineChanged() {
+        Downloads.halted = offlineNow
+        plexTick++
+        if (!offlineNow) {
+            Downloads.start(this)
+            if (Plex.linked) plexRefresh(false)
+        }
+    }
+
+    // ---- downloads (Downloads.kt and DownloadService.kt do the work)
+
+    /** Plex titles and files on a share can be downloaded to the headset. */
+    private fun downloadable(uri: String) = Plex.isPlex(uri) || Net.isNet(uri)
+
+    /** Queues Plex titles and share files for the headset (or the drive picked in Settings › Downloads), and says so. */
+    private fun download(list: List<Item>) {
+        if (offlineNow) { message = "Offline mode is on. Turn it off in Settings to download."; return }
+        val dls = list.filter { downloadable(it.uri) }.mapNotNull { it ->
+            if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri)?.let { t -> Downloads.forPlex(it.uri, t) }
+            else { val e = epOf(it); Downloads.forShare(it.uri, it.name, it.title, e?.show, e?.season ?: 0) }
+        }
+        if (dls.isEmpty()) return
+        val size = dls.filter { Downloads.of(it.uri) == null }.sumOf { it.size }
+        lifecycleScope.launch {
+            val free = withContext(Dispatchers.IO) { Downloads.checkPlaces(this@MainActivity); Downloads.freeBytes(this@MainActivity) }
+            val where = Downloads.placeName(Downloads.target)
+            if (!Downloads.isUp(Downloads.target)) { message = "$where isn't connected. Plug it in, or pick another place in Settings › Downloads."; return@launch }
+            if (size > free - (1L shl 30)) { message = "Not enough space on $where: that's %.1f GB and %.1f GB is free.".format(size / 1e9, free / 1e9); return@launch }
+            val n = Downloads.add(this@MainActivity, dls)
+            if (n > 0) note("Downloading " + (if (n == 1) "1 title" else "$n titles") + " to $where · Settings › Downloads")
+        }
+    }
+
+    private fun gb(b: Long) = if (b >= 1e9) "%.1f GB".format(b / 1e9) else "%d MB".format(b / 1_000_000)
+
+    /** "3 on the headset, 41.2 GB · 1 downloading" */
+    private fun downloadsLine(): String {
+        val l = Downloads.list; val done = l.count { it.done }; val going = l.count { it.active }
+        if (l.isEmpty()) return "Download from Plex or copy from a share, to watch with no network"
+        return listOfNotNull(if (done > 0) "$done downloaded, ${gb(Downloads.usedBytes())}" else null, if (going > 0) "$going downloading" else null,
+            l.count { it.state == "paused" }.takeIf { it > 0 }?.let { "$it paused" }).joinToString(" · ")
+    }
+
+    /** Every download, by where it is: how much room each drive has, where new ones go, the quality, and each one's state. */
+    @Composable
+    private fun DownloadsPage() {
+        val l = Downloads.list
+        val places = listOf(Downloads.Place("", "This headset", "")) + Downloads.places
+        var spaces by remember { mutableStateOf(mapOf<String, Pair<Long, Long>>()) }
+        val doneCount = l.count { it.done }
+        LaunchedEffect(places.size, doneCount) {
+            while (true) {
+                spaces = withContext(Dispatchers.IO) {
+                    Downloads.checkPlaces(this@MainActivity)
+                    places.mapNotNull { pl -> Downloads.space(this@MainActivity, pl.id)?.let { pl.id to it } }.toMap()
+                }
+                delay(10_000)
+            }
+        }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) Downloads.chooseTarget(Downloads.addPlace(this@MainActivity, u).id) }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(28.dp)) {
+            item(key = "head") {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBtn(Ic.back, "Back to Settings", below = true) { page = "settings" }
+                        Spacer(Modifier.width(14.dp)); Text("Settings  ›  ", fontSize = 24.sp, color = dim); Text("Downloads", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text("Films and episodes from Plex, and files from your shares, kept on the headset (or a drive plugged into it) to watch with no network. " +
+                        "They stay where they are in the library and play from the copy; where you stop and what you've watched go back to Plex the next time it can be reached. " +
+                        "They're in an ISO Player folder (on the headset: Movies/ISO Player), named the way media apps expect, with Plex's subtitle files beside them.",
+                        color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+
+                    Text("Room", fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp))
+                    places.forEach { pl -> SpaceBar(pl, spaces[pl.id]) }
+                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(8.dp).background(PlexAmber, CircleShape)); Text("  downloads    ", color = dim, fontSize = 12.sp)
+                        Box(Modifier.size(8.dp).background(LocalContentColor.current.copy(alpha = 0.35f), CircleShape)); Text("  everything else    ", color = dim, fontSize = 12.sp)
+                        Box(Modifier.size(8.dp).border(1.dp, LocalContentColor.current.copy(alpha = 0.3f), CircleShape)); Text("  free", color = dim, fontSize = 12.sp)
+                    }
+
+                    Text("Save new downloads to", fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp))
+                    FlowRow(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        places.forEach { pl ->
+                            val up = Downloads.isUp(pl.id)
+                            Pill(pl.label + if (!up) " (not connected)" else "", Downloads.target == pl.id) { if (up) Downloads.chooseTarget(pl.id) else note("Plug in ${pl.label} first") }
+                        }
+                        Pill("Add a drive or folder…") { picker.launch(null) }
+                    }
+                    Text("Pick a folder on an SSD or a card to keep downloads there. What's on a drive that isn't plugged in stays listed here, and plays again once it's back.",
+                        color = dim, fontSize = 12.sp)
+
+                    Text("Quality for Plex downloads", fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp))
+                    Row(Modifier.padding(vertical = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Plex.qualities.forEach { (n, k) -> AmberPill(n, Downloads.kbps == k) { Downloads.chooseQuality(k) } }
+                    }
+                    Text(if (Downloads.kbps == 0) "The file exactly as it is on the server: 3D stays 3D, the sound stays as it is."
+                        else "Plex converts each one to a smaller file. A converted picture has one eye, so Blu-ray 3D (MVC) and MV-HEVC 3D come out 2D; side-by-side and over-under files keep both eyes, since they're in one picture. Dolby Vision comes as its base layer. A converted download starts over if it's interrupted. Files from shares are always copied as they are.",
+                        color = dim, fontSize = 12.sp)
+                    Box(Modifier.padding(top = 14.dp).fillMaxWidth().height(1.dp).background(LocalContentColor.current.copy(alpha = 0.12f)))
+                    if (l.isEmpty()) Text("Nothing downloaded yet. Pinch and hold a Plex film, an episode or a file from a share and pick Download, select a few and tap Download, or open a show and download a season.",
+                        color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
+                }
+            }
+            for (pl in places) {
+                val mine = l.filter { it.place == pl.id }
+                if (mine.isEmpty()) continue
+                val up = Downloads.isUp(pl.id)
+                item(key = "h:" + pl.id) {
+                    Text(pl.label + (if (!up) " · not connected" else "") + " · " + (if (mine.size == 1) "1 title" else "${mine.size} titles") + " · " + gb(Downloads.usedBytes(pl.id)),
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = if (up) LocalContentColor.current else dim, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
+                }
+                items(mine, key = { "d:" + it.uri }) { d ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp).alpha(if (up) 1f else 0.55f), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(d.uri, d.name, Modifier.width(112.dp).height(63.dp), lift = false)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(d.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(when {
+                                d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in ${pl.label} to play it"
+                                d.state == "paused" -> "Paused · ${gb(d.got)} of ${gb(d.size)}"
+                                d.state == "queued" -> "Waiting its turn" + if (d.size > 0) " · ${gb(d.size)}" else ""
+                                d.state == "going" -> (if (d.size > 0) "${(d.fraction * 100).toInt()}% · ${gb(d.got)} of ${gb(d.size)}" else gb(d.got)) + if (d.kbps > 0) " · Plex is converting" else ""
+                                else -> d.err.ifBlank { "Stopped" } + " · ${gb(d.got)} of ${gb(d.size)}"
+                            }, color = if (d.state == "failed") Color(0xFFFF8A80) else dim, fontSize = 13.sp)
+                            if (!d.done) Box(Modifier.padding(top = 5.dp).fillMaxWidth(0.9f).height(3.dp).clip(RoundedCornerShape(2.dp)).background(LocalContentColor.current.copy(alpha = 0.12f))) {
+                                Box(Modifier.fillMaxHeight().fillMaxWidth(d.fraction.coerceAtLeast(0.01f)).background(PlexAmber))
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            when {
+                                d.done -> {}
+                                d.state == "paused" || d.state == "failed" || d.state == "waiting" -> Pill(if (d.state == "paused") "Carry on" else "Try again") { Downloads.resume(this@MainActivity, d.uri) }
+                                else -> Pill("Pause") { Downloads.pause(d.uri) }
+                            }
+                            Pill(if (d.done) "Remove" else "Cancel") { Downloads.remove(this@MainActivity, d.uri) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** One drive's room as a thin bar: downloads, everything else, and what's free. */
+    @Composable
+    private fun SpaceBar(pl: Downloads.Place, sp: Pair<Long, Long>?) {
+        val up = Downloads.isUp(pl.id); val mine = Downloads.usedBytes(pl.id)
+        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(pl.label, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(when {
+                    sp != null -> "${gb(mine)} downloads · ${gb((sp.first - sp.second - mine).coerceAtLeast(0))} else · ${gb(sp.second)} free of ${gb(sp.first)}"
+                    !up -> "not connected" + if (mine > 0) " · ${gb(mine)} of downloads on it" else ""
+                    else -> "…"
+                }, color = dim, fontSize = 12.sp)
+                if (pl.id.isNotEmpty() && Downloads.list.none { it.place == pl.id })
+                    Text("Forget", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(6.dp)).clickable { Downloads.removePlace(this@MainActivity, pl.id) }.padding(horizontal = 6.dp, vertical = 2.dp), color = skin.fill, fontSize = 12.sp)
+            }
+            Box(Modifier.padding(top = 5.dp).fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(LocalContentColor.current.copy(alpha = 0.08f))) {
+                if (sp != null && sp.first > 0) Row(Modifier.fillMaxSize()) {
+                    val a = (mine.toFloat() / sp.first).coerceIn(0f, 1f)
+                    val b = ((sp.first - sp.second - mine).toFloat() / sp.first).coerceIn(0f, 1f - a)
+                    if (mine > 0) Box(Modifier.fillMaxHeight().weight(maxOf(a, 0.006f)).background(PlexAmber))
+                    if (b > 0f) Box(Modifier.fillMaxHeight().weight(b).background(LocalContentColor.current.copy(alpha = 0.35f)))
+                    val rest = 1f - maxOf(a, if (mine > 0) 0.006f else 0f) - b
+                    if (rest > 0.0001f) Spacer(Modifier.weight(rest))
+                }
+            }
         }
     }
 
@@ -823,13 +1028,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val u = uri.toString()
             val at = startAt ?: if (settings.alwaysResume) resume?.positionMs ?: 0L else 0L
             var conv = false; var kbps = 0
-            val src = withContext(Dispatchers.IO) {
+            val local = Downloads.localUri(u)?.takeIf { l -> Downloads.lengthOf(this@MainActivity, l) > 0 }
+            val src = if (local != null) local else if (offlineNow) null else withContext(Dispatchers.IO) {
                 val orig = Plex.playUrl(u)
                 val q = Plex.qualities.getOrNull(Plex.awayQuality)?.second ?: 0
                 if (orig != null && (forceConvert || (!Plex.atHome && q > 0))) { kbps = if (forceConvert) 0 else q; Plex.convertUrl(u, at, kbps)?.also { conv = true } ?: orig } else orig
             }
             busy = false
-            if (src == null) { message = "Couldn't reach the Plex server" + (Plex.server?.let { " (${it.name})" } ?: "") + ". Is it on, and on this network?"; return@launch }
+            if (src == null && offlineNow) { message = "You're offline, and this one isn't downloaded. Downloaded titles play."; return@launch }
+            if (src == null) { message = "Couldn't reach the Plex server" + (Plex.server?.let { " (${it.name})" } ?: "") + ". Is it on, and on this network?" + (if (Downloads.list.any { it.done }) " Downloaded titles still play." else ""); return@launch }
             convKbps = kbps; convOffset = if (conv) at else 0L
             startFile(uri, name, if (conv) (resume?.copy(positionMs = 0) ?: resume) else resume, src)
             if (conv) note(if (forceConvert) "The original won't play here, so Plex is converting it (in 2D)" else "Plex is converting this to ${Plex.qualities[Plex.awayQuality].first} while you're away")
@@ -1066,6 +1273,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], userDir[u] ?: scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
         recents.filter { it.uri !in uris && it.name !in names && !Plex.isPlex(it.uri) }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
+        val inList = out.map { it.uri }.toHashSet()
+        Downloads.list.filter { it.fromShare && it.done && it.uri !in inList }.forEach { d -> out.add(Item(d.uri, d.file, byUri[d.uri], userDir[d.uri] ?: "", this.names[d.uri] ?: d.file.substringBeforeLast('.'))) }
         // Plex titles from the libraries picked on the Network page
         if (Plex.linked && plexReady && plexTick >= 0) {
             val asFolder = Plex.asFolder; val secName = Plex.sections.associate { it.key to it.title }
@@ -1075,7 +1284,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
         // 3D & VR only keeps flat titles out (search still finds them); Plex ones not looked at yet show once they turn out 3D.
         // Each tab has its own switch; the private shelf goes by where each title lives.
-        val q = search.isBlank()
+        val q = search.isBlank(); val off = offlineNow
         val onlyPlex = Plex.only3D && q; val onlyLocal = settings.only3DLocal && q; val onlyNet = settings.only3DNet && q; val onlyAll = settings.only3DAll && q
         // each title's kind and place are worked out once here (this runs over every title whenever the library changes)
         val st = settings; val tab = place; val hid = hidden; val shf = shelf; val priv = privateView; val sec = plexSection; val prog = progress
@@ -1086,7 +1295,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             ((st.showMask shr k) and 1) == 1 && (st.watchMask and watchBit(it)) != 0 && (priv || tab == 0 || pl == tab) &&
                 (!(if (!priv && tab == 0) onlyAll else when (pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
                     !(k == 3 || (k == 0 && disc3d[it.uri]?.startsWith("2D") == true)) || isEp(it)) &&
-                (pl != 3 || sec.isEmpty() || tab != 3 || priv || Plex.titleOf(it.uri)?.section == sec)
+                (pl != 3 || sec.isEmpty() || tab != 3 || priv || Plex.titleOf(it.uri)?.section == sec) &&
+                (pl == 1 || Downloads.available(it.uri) || !(off || (pl == 3 && (plexOffline || (tab == 3 && st.onlyDownloaded)))))
         }
         val uniq = vis.distinctBy { it.uri }
         val low = HashMap<String, String>(uniq.size * 2); uniq.forEach { low[it.uri] = it.name.lowercase() }
@@ -1810,6 +2020,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 page == "library" && showOpen != null -> showOpen = null
                 page == "network" -> nvUp()
                 page == "plex" -> page = "settings"
+                page == "downloads" -> page = "settings"
                 page != "library" -> page = "library"
                 disc != null -> closeDisc()
                 selecting -> endSelect()
@@ -1869,7 +2080,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Column {
                         TitleBar(k, "")
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
-                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "plex") PlexSettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
+                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "plex") PlexSettingsPage() else if (page == "downloads") DownloadsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
                             renaming?.let { RenameForm(it) }
                             fileCard?.let { FileCard(it) }
@@ -1992,6 +2203,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         .padding(horizontal = 5.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         dots.forEach { c -> Box(Modifier.size(8.dp).background(c, CircleShape)) }
                         if (versions > 1) Text("$versions", color = Color.White.copy(alpha = 0.9f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                // downloaded to the headset (a small arrow), or how far along the download is
+                Downloads.of(item.uri)?.let { d ->
+                    Row(Modifier.align(Alignment.TopEnd).padding(6.dp).background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(6.dp)).padding(horizontal = 5.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Ic.download, if (d.done) "Downloaded" else "Downloading", tint = if (!d.done) PlexAmber else Color.White.copy(alpha = if (Downloads.isUp(d.place)) 0.92f else 0.35f), modifier = Modifier.size(13.dp))
+                        if (!d.done) Text(" " + when (d.state) { "paused" -> "paused"; "failed" -> "!"; "queued" -> "…"; else -> "${(d.fraction * 100).toInt()}%" },
+                            color = Color.White.copy(alpha = 0.92f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 // how far in: a thin bar along the bottom
@@ -2239,6 +2459,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Box(Modifier.fillMaxWidth().height(2.dp).background(if (on) c else Color.Transparent, RoundedCornerShape(1.dp)))
                 }
             }
+            if (offlineNow) Text("Offline", Modifier.padding(start = 10.dp, bottom = 9.dp).clip(RoundedCornerShape(8.dp)).background(skin.fill.copy(alpha = 0.18f))
+                .clickable { page = "settings" }.padding(horizontal = 10.dp, vertical = 4.dp), color = skin.fill, fontSize = 12.sp)
         }
     }
 
@@ -2354,6 +2576,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Text(name + (if (seasons.size > 1) "  ›  " + (if (season == 0) "Specials" else "Season $season") else ""), fontSize = 24.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(showLine(eps).substringBefore(" · next") + " · " + placeName(sorted[0].uri).substringBefore(" · "), color = dim, fontSize = 14.sp)
                         }
+                        if (sorted.any { downloadable(it.uri) }) {
+                            val inSeason = sorted.filter { epOf(it)!!.season == season && downloadable(it.uri) }
+                            val left = inSeason.filter { Downloads.of(it.uri) == null }
+                            val sName = if (season == 0) "Specials" else if (seasons.size > 1) "Season $season" else "the show"
+                            if (left.isNotEmpty()) Pill("Download $sName") { download(left) }
+                            else if (inSeason.all { Downloads.of(it.uri)?.done == true }) Text("Downloaded", color = dim, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 8.dp))
+                            Spacer(Modifier.width(10.dp))
+                        }
                         next?.let { n ->
                             val e = epOf(n)!!; val p = progress[n.uri]
                             Button(onClick = { playItem(n) }, enabled = !busy) { Text((if ((p?.pos ?: 0L) > 0) "Resume" else "Play") + " S${e.season} · E${e.ep}") }
@@ -2378,7 +2608,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Text(listOfNotNull(epLength(v).takeIf { it > 0 }?.let { fmtLeft(it) }, p?.takeIf { it.pos > 0 }?.let { "stopped at " + fmtTime(it.pos) }, if (v == next && (p?.pos ?: 0L) == 0L) "next" else null).joinToString(" · "),
                             color = dim, fontSize = 13.sp)
                     }
+                    val d = Downloads.of(v.uri)
+                    if (d != null && !d.done) Text(when (d.state) { "paused" -> "Paused"; "failed", "waiting" -> "Waiting"; "queued" -> "Queued"; else -> "${(d.fraction * 100).toInt()}%" },
+                        color = accent, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
                     if (epWatched(v)) Text("✓", color = accent, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 10.dp))
+                    // download: the arrow; downloaded, it's lit (pinch it for the choices, Remove among them)
+                    if (downloadable(v.uri)) IconBtn(Ic.download, when { d == null -> "Download"; d.done -> "Downloaded"; else -> "Downloading · cancel" }, 40.dp, if (d?.done == true) ON else NORMAL) {
+                        when { d == null -> download(listOf(v)); d.done -> holdMenu = v; else -> Downloads.remove(this@MainActivity, v.uri) }
+                    }
                     IconBtn(Ic.info, "Details", 40.dp) { details(v) }
                 }
             }
@@ -2512,6 +2749,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Choice("Remove from Continue watching") { markWatched(listOf(it), false) }
                     Choice("Mark as watched") { markWatched(listOf(it), true) }
                     Choice("Play from the start") { playItem(it, true) }
+                    if (downloadable(it.uri)) Downloads.of(it.uri).let { d ->
+                        when {
+                            d == null -> Choice("Download to the headset") { download(listOf(it)) }
+                            d.done -> Choice("Remove the download") { Downloads.remove(this@MainActivity, it.uri) }
+                            else -> Choice("Cancel the download") { Downloads.remove(this@MainActivity, it.uri) }
+                        }
+                    }
                     Choice("Details") { details(it) }
                 }
             },
@@ -2703,7 +2947,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             item(key = "tools") {
                 Column {
-                    if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val n = selected.size + selFolders.size
                         Text("$n selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
                         Pill("New folder") { folderDialog = "new" }
@@ -2714,6 +2958,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Label as…") { labelFor = all.filter { it.uri in selected } }
                         if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Watched") { markWatched(all.filter { it.uri in selected }, true); endSelect() }
                         if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Not watched") { markWatched(all.filter { it.uri in selected }, false); endSelect() }
+                        val dlSel = selected.filter { downloadable(it) }
+                        if (dlSel.any { Downloads.of(it) == null }) Pill("Download") { download(all.filter { it.uri in dlSel }); endSelect() }
+                        if (dlSel.any { Downloads.of(it) != null }) Pill("Remove download") { dlSel.forEach { Downloads.remove(this@MainActivity, it) }; endSelect() }
                         if (selFolders.size == 1 && selected.isEmpty()) Pill("Rename") { folderDialog = "rename" }
                         if (selFolders.isNotEmpty() && selected.isEmpty() && selFolders.all { it in userPaths() }) Pill("Remove folder") { removeFolders() }
                         Pill("Select all") { selected = all.map { it.uri }.toSet() }
@@ -2944,7 +3191,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun mine(n: String) = SubText.isSub(n) && n.startsWith(base, true)
         val out = ArrayList<SubSrc>()
         try {
-            if (Plex.isPlex(uri)) Plex.subtitleFiles(uri.toString(), java.io.File(cacheDir, "plexsubs")).forEach { (l, f) -> out.add(SubSrc(l, Uri.fromFile(f).toString())) }
+            val kept = Downloads.of(uri.toString())?.takeIf { it.done }?.subs.orEmpty()
+            if (kept.isNotEmpty()) kept.forEach { s -> out.add(SubSrc(s.substringBefore('\t'), s.substringAfter('\t'))) }
+            else if (Plex.isPlex(uri) && !offlineNow) Plex.subtitleFiles(uri.toString(), java.io.File(cacheDir, "plexsubs")).forEach { s -> out.add(SubSrc(s.label, Uri.fromFile(s.file).toString())) }
             else if (Net.isNet(uri)) {
                 val segs = uri.pathSegments; val server = Net.servers[uri.host ?: ""]
                 if (server != null && segs.size >= 2) {
@@ -3076,7 +3325,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     /** How many of the library's filter groups leave something out. */
-    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7).count { it }
+    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7, place == 3 && settings.onlyDownloaded).count { it }
 
     /** The Filter button and its menu: kinds, watched state, and where the files are. */
     @Composable
@@ -3104,10 +3353,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text("Plex", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp), color = PlexAmber, fontSize = 12.sp)
                     DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = Plex.only3D, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only titles that are 3D or VR", fontSize = 14.sp) } },
                         onClick = { Plex.only3D = !Plex.only3D; plexTick++ })
+                    DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = s.onlyDownloaded, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only what's downloaded", fontSize = 14.sp) } },
+                        onClick = { applySettings(settings.copy(onlyDownloaded = !settings.onlyDownloaded)) })
                 }
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 DropdownMenuItem(text = { Text("Show everything", fontSize = 14.sp, color = if (n > 0) skin.fill else dim) }, enabled = n > 0,
-                    onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7)) })
+                    onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7, onlyDownloaded = false)) })
             }
         }
     }
@@ -3566,6 +3817,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 else IconBtn(Ic.update, if (r != null) "Update to ${r.version}" else "Check for updates", 40.dp, if (r != null) ON else NORMAL, below = true) { if (r != null) installUpdate() else checkForUpdate(true) }
             }
             Spacer(Modifier.height(12.dp))
+            // offline mode first: the one to reach for on a plane
+            Toggle("Offline mode", "Only what's on the headset and your downloads show and play. Plex and shares wait, and so do downloads. " +
+                (if (netDown) "It's on by itself right now: the headset has no network." else "Comes on by itself when the headset has no network."), offlineNow) {
+                applySettings(s.copy(offlineMode = it)); offlineChanged()
+            }
             // in order of how often people change them: the look first, the set-and-forget things last
             ThemeChoice(s)
             Toggle("Theme the menus too", "The library and settings wear the same look as the player controls. Off: plain menus, themed player only.", s.themeMenus) { applySettings(s.copy(themeMenus = it)) }
@@ -3598,6 +3854,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Text(if (!Plex.linked) "Not linked" else listOfNotNull(Plex.account.ifBlank { null }, Plex.server?.name, if (Plex.only3D) "3D & VR only" else null, if (Plex.sync) "syncing" else "not syncing").joinToString(" · "), color = dim, fontSize = 13.sp)
                 }
                 Text("›", fontSize = 22.sp, color = PlexAmber)
+            }
+            if (Plex.linked || Downloads.list.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(12.dp)).border(1.dp, LocalContentColor.current.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                .clickable { page = "downloads" }.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.download, null, Modifier.size(20.dp)); Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Downloads", fontSize = 16.sp)
+                    Text(downloadsLine(), color = dim, fontSize = 13.sp)
+                }
+                Text("›", fontSize = 22.sp)
             }
             Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
             Text("TV shows", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
