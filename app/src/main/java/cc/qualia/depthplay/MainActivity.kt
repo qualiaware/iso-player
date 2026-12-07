@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var fileName = ""
     private var scanned by mutableStateOf(listOf<Pair<String, String>>())
     private var folders by mutableStateOf(listOf<String>())
+    private var netSel by mutableStateOf<String?>(null)                // the Network tab's sub-tab: null all, else a computer's id
     private var localVol by mutableStateOf<String?>(null)              // the Local tab's sub-tab: null all, "" this headset, else a drive's id
     private var volNames by mutableStateOf(mapOf<String, String>())   // drives seen (their id to their name), kept for when they're unplugged
     private var volsUp by mutableStateOf(setOf<String>())             // the drives plugged in now
@@ -1100,7 +1101,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun placeOf(uri: String): Int = when { Plex.isPlex(uri) -> 3; Net.isNet(uri) -> 2; else -> 1 }
     private fun placeName(uri: String): String = when (placeOf(uri)) {
         3 -> "Plex · " + (Plex.server?.name ?: "")
-        2 -> netServers[uri.removePrefix("smb://").substringBefore('/')]?.label ?: "Network"
+        2 -> volName("net:" + srvOf(uri))
         else -> volName(volOf(uri))
     }
     /**
@@ -1116,11 +1117,40 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 u.scheme != "content" -> ""
                 u.authority == "com.android.externalstorage.documents" -> android.provider.DocumentsContract.getDocumentId(u).substringBefore(':').let { if (it == "primary" || it == "home") "" else it }
                 u.authority in ownStores -> ""
-                else -> "app:" + u.authority
+                else -> {
+                    // an app that hands over several drives (Paragon) often starts its ids with the drive's: one tab each then
+                    val id = try { android.provider.DocumentsContract.getDocumentId(u) } catch (e: Exception) { "" }
+                    val drive = if (id.contains(':')) id.substringBefore(':').takeIf { it.isNotBlank() && it.length <= 64 } else null
+                    "app:" + u.authority + (drive?.let { "#$it" } ?: "")
+                }
             }
         } catch (e: Exception) { "" }
     }
-    private fun volName(v: String): String = volRenames[v]?.takeIf { it.isNotBlank() } ?: if (v.isEmpty()) "This headset" else volNames[v] ?: if (v.startsWith("app:")) "Another app" else "A drive"
+    /** Where a title is on the headset's side: its drive, or for a download the drive it was saved to. */
+    private fun localVolOf(uri: String): String {
+        val d = Downloads.of(uri)?.takeIf { it.done } ?: return volOf(uri)
+        if (d.place.isEmpty()) return ""
+        val pl = Downloads.placeOf(d.place) ?: return ""
+        return try { val t = Uri.parse(pl.tree); volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)).toString()) } catch (e: Exception) { "" }
+    }
+    /** The computer a share file is on. */
+    private fun srvOf(uri: String) = uri.removePrefix("smb://").substringBefore('/')
+    /** A source's name: the one given it by hand, else its own (a drive's, an app's, a computer's). */
+    private fun volName(v: String): String {
+        volRenames[v]?.takeIf { it.isNotBlank() }?.let { return it }
+        if (v.startsWith("app:") && v.contains('#')) {
+            // named by hand before its drives were told apart: that name, while there's only the one drive
+            val base = v.substringBefore('#')
+            val many = volNames.keys.count { it.startsWith("$base#") } > 1
+            if (!many) volRenames[base]?.takeIf { it.isNotBlank() }?.let { return it }
+            return volNames[v] ?: volNames[base] ?: "Another app"
+        }
+        return when {
+            v.isEmpty() -> "This headset"
+            v.startsWith("net:") -> netServers[v.removePrefix("net:")]?.label ?: "A computer"
+            else -> volNames[v] ?: if (v.startsWith("app:")) "Another app" else "A drive"
+        }
+    }
 
     /** Which drives are plugged in, and their names (kept, so an unplugged drive is still called by its name). */
     private fun refreshVolumes() {
@@ -1129,13 +1159,21 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val up = vols.filter { it.state == android.os.Environment.MEDIA_MOUNTED || it.state == android.os.Environment.MEDIA_MOUNTED_READ_ONLY }.mapNotNull { it.uuid }.toSet()
         // folders from other apps: named after the app, there when the app's folder still answers
         val trees = folders.map { Uri.parse(it) }.filter { it.authority != null && it.authority !in ownStores }
-        val apps = trees.mapNotNull { t -> t.authority?.let { a -> "app:$a" to (try { packageManager.resolveContentProvider(a, 0)?.applicationInfo?.loadLabel(packageManager)?.toString() } catch (e: Exception) { null } ?: a.substringBeforeLast('.').substringAfterLast('.').replaceFirstChar { c -> c.uppercase() }) } }.toMap()
+        fun appLabel(a: String) = try { packageManager.resolveContentProvider(a, 0)?.applicationInfo?.loadLabel(packageManager)?.toString() } catch (e: Exception) { null } ?: a.substringBeforeLast('.').substringAfterLast('.').replaceFirstChar { c -> c.uppercase() }
+        fun treeKey(t: Uri) = try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)).toString()) } catch (e: Exception) { "app:" + t.authority }
+        // each app's drives: "Paragon" for one, "Paragon · drive 1", "· drive 2" when its folders are on several
+        val apps = HashMap<String, String>()
+        trees.groupBy { it.authority!! }.forEach { (a, ts) ->
+            val keys = ts.map { treeKey(it) }.distinct().sorted()
+            apps["app:$a"] = appLabel(a)
+            keys.forEachIndexed { i, k -> if (k != "app:$a") apps[k] = appLabel(a) + if (keys.size > 1) " · drive ${i + 1}" else "" }
+        }
         val names = volNames + vols.associate { it.uuid!! to it.getDescription(this) } + apps
         if (names != volNames) { volNames = names; store.putMap("volNames", names) }
         volsUp = up + volsUp.filter { it.startsWith("app:") }
         if (trees.isNotEmpty()) lifecycleScope.launch {
             val have = scanned.map { volOf(it.first) }.filter { it.startsWith("app:") }.toSet()
-            val ok = withContext(Dispatchers.IO) { trees.groupBy { "app:" + it.authority }.filter { (k, ts) -> k in have || ts.any { t -> try {
+            val ok = withContext(Dispatchers.IO) { trees.groupBy { treeKey(it) }.filter { (k, ts) -> k in have || ts.any { t -> try {
                 contentResolver.query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), null, null, null, null)?.use { true } == true
             } catch (e: Exception) { false } } }.keys }
             volsUp = up + ok
@@ -1390,7 +1428,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
         // 3D & VR only keeps flat titles out (search still finds them); Plex ones not looked at yet show once they turn out 3D.
         // Each tab has its own switch; the private shelf goes by where each title lives.
-        val q = search.isBlank(); val off = offlineNow; val lv = localVol
+        val q = search.isBlank(); val off = offlineNow; val lv = localVol; val ns = netSel
         val ex = if (settings.extrasWithFilm) extrasIn(out) else Extras(emptyMap(), emptySet())
         extrasNow = ex.byOwner; val exAll = ex.all
         val onlyPlex = Plex.only3D && q; val onlyLocal = settings.only3DLocal && q; val onlyNet = settings.only3DNet && q; val onlyAll = settings.only3DAll && q
@@ -1400,12 +1438,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val vis = out.filter {
             if (it.uri in hid || (it.uri in shf) != priv || (q && it.uri in exAll)) return@filter false
             val k = kindFor(it).also { k -> kindOfIt[it.uri] = k }; val pl = placeOf(it.uri)
-            ((st.showMask shr k) and 1) == 1 && (st.watchMask and watchBit(it)) != 0 && (priv || tab == 0 || pl == tab) &&
-                (!(if (!priv && tab == 0) onlyAll else when (pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
+            val dlHere = !priv && tab == 1 && pl != 1 && st.localDownloads && Downloads.available(it.uri)
+            ((st.showMask shr k) and 1) == 1 && (st.watchMask and watchBit(it)) != 0 && (priv || tab == 0 || pl == tab || dlHere) &&
+                (!(if (!priv && tab == 0) onlyAll else when (if (dlHere) 1 else pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
                     !(k == 3 || (k == 0 && disc3d[it.uri]?.startsWith("2D") == true)) || isEp(it)) &&
                 (pl != 3 || sec.isEmpty() || tab != 3 || priv || Plex.titleOf(it.uri)?.section == sec) &&
                 (pl == 1 || Downloads.available(it.uri) || !(off || (pl == 3 && plexOffline) || (tab == pl && st.onlyDownloaded))) &&
-                (tab != 1 || priv || lv == null || volOf(it.uri) == lv)
+                (tab != 1 || priv || lv == null || localVolOf(it.uri) == lv) &&
+                (tab != 2 || priv || ns == null || srvOf(it.uri) == ns)
         }
         val uniq = vis.distinctBy { it.uri }
         val low = HashMap<String, String>(uniq.size * 2); uniq.forEach { low[it.uri] = it.name.lowercase() }
@@ -2812,7 +2852,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         color = accent, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
                     if (epWatched(v)) Text("✓", color = accent, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 10.dp))
                     // download: the arrow; downloaded, it's lit (pinch it for the choices, Remove among them)
-                    if (downloadable(v.uri)) IconBtn(Ic.download, when { d == null -> "Download"; d.done -> "Downloaded"; else -> "Downloading · cancel" }, 40.dp, if (d?.done == true) ON else NORMAL) {
+                    if (downloadable(v.uri)) IconBtn(if (d?.done == true) Ic.downloaded else Ic.download, when { d == null -> "Download"; d.done -> "Downloaded · choices"; else -> "Downloading · cancel" }, 40.dp) {
                         when { d == null -> download(listOf(v)); d.done -> holdMenu = v; else -> Downloads.remove(this@MainActivity, v.uri) }
                     }
                     IconBtn(Ic.info, "Details", 40.dp) { details(v) }
@@ -2938,25 +2978,36 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     /** Pinch and hold on a Continue watching film: take it off the row, mark it watched, or look at its details. */
     @Composable
+    /** What can be done with a title: the pinch-and-hold menu, and the same choices on its details card. */
+    private fun choicesFor(it: Item, onCard: Boolean): List<Pair<String, () -> Unit>> {
+        val c = ArrayList<Pair<String, () -> Unit>>()
+        epOf(it)?.let { e -> c.add("Go to the show" to { libPath = ""; search = ""; searchOpen = false; showOpen = e.showKey }) }
+        val p = progress[it.uri]
+        if (onCard) c.add((if (p?.watched == true) "Mark as not watched" else "Mark as watched") to { markWatched(listOf(it), p?.watched != true) })
+        else { c.add("Remove from Continue watching" to { markWatched(listOf(it), false) }); c.add("Mark as watched" to { markWatched(listOf(it), true) }) }
+        if (!onCard) c.add("Play from the start" to { playItem(it, true) })
+        if (!onCard) extrasNow[it.uri]?.size?.let { n -> c.add((if (n == 1) "The extra" else "The $n extras") to { details(it) }) }
+        if (downloadable(it.uri)) Downloads.of(it.uri).let { d ->
+            when {
+                d == null -> c.add("Download to the headset" to { download(listOf(it)) })
+                d.done -> c.add("Remove the download" to { Downloads.remove(this@MainActivity, it.uri) })
+                else -> c.add("Cancel the download" to { Downloads.remove(this@MainActivity, it.uri) })
+            }
+        }
+        if (onCard) { c.add("Rename" to { renaming = it }); c.add("Label as…" to { labelFor = listOf(it) }) }
+        else c.add("Details" to { details(it) })
+        return c
+    }
+
+    @Composable
     private fun HoldMenu(it: Item) {
         AlertDialog(onDismissRequest = { holdMenu = null },
             title = { Text(it.title) },
             text = {
                 Column {
-                    @Composable fun Choice(t: String, act: () -> Unit) = Text(t, Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { holdMenu = null; act() }.padding(horizontal = 10.dp, vertical = 12.dp), fontSize = 15.sp)
-                    epOf(it)?.let { e -> Choice("Go to the show") { libPath = ""; search = ""; searchOpen = false; showOpen = e.showKey } }
-                    Choice("Remove from Continue watching") { markWatched(listOf(it), false) }
-                    Choice("Mark as watched") { markWatched(listOf(it), true) }
-                    Choice("Play from the start") { playItem(it, true) }
-                    extrasNow[it.uri]?.size?.let { n -> Choice(if (n == 1) "The extra" else "The $n extras") { details(it) } }
-                    if (downloadable(it.uri)) Downloads.of(it.uri).let { d ->
-                        when {
-                            d == null -> Choice("Download to the headset") { download(listOf(it)) }
-                            d.done -> Choice("Remove the download") { Downloads.remove(this@MainActivity, it.uri) }
-                            else -> Choice("Cancel the download") { Downloads.remove(this@MainActivity, it.uri) }
-                        }
+                    choicesFor(it, false).forEach { (t, act) ->
+                        Text(t, Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { holdMenu = null; act() }.padding(horizontal = 10.dp, vertical = 12.dp), fontSize = 15.sp)
                     }
-                    Choice("Details") { details(it) }
                 }
             },
             confirmButton = { TextButton(onClick = { holdMenu = null }) { Text("Close") } })
@@ -3201,7 +3252,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         }
                         // Local: this headset and each drive, by name (an unplugged one stays, greyed)
                         if (place == 1) {
-                            val drives = (folders.map { f -> try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(f), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f))).toString()) } catch (e: Exception) { "" } } +
+                            Spacer(Modifier.width(10.dp))
+                            if (Downloads.list.any { it.done }) DotToggle("Include downloads", settings.localDownloads, skin.fill) { applySettings(settings.copy(localDownloads = !settings.localDownloads)) }
+                            val dlDrives = if (settings.localDownloads) Downloads.list.filter { it.done }.map { localVolOf(it.uri) } else emptyList()
+                            val drives = (dlDrives + folders.map { f -> try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(f), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f))).toString()) } catch (e: Exception) { "" } } +
                                 every.filter { placeOf(it.uri) == 1 }.map { volOf(it.uri) }).filter { it.isNotEmpty() }.distinct()
                             if (localVol != null && localVol != "" && localVol !in drives) LaunchedEffect(localVol) { localVol = null }
                             if (drives.isNotEmpty()) {
@@ -3210,6 +3264,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 SubTab(volName(""), localVol == "", skin.fill, onHold = { renamingVol = "" }) { localVol = if (localVol == "") null else "" }
                                 drives.forEach { v ->
                                     SubTab(volName(v) + if (v in volsUp) "" else " · not connected", localVol == v, if (v in volsUp) skin.fill else dim, onHold = { renamingVol = v }) { localVol = if (localVol == v) null else v }
+                                }
+                            }
+                        }
+                        // Network: each computer, by name (pinch and hold to rename)
+                        if (place == 2) {
+                            val comps = (netSources.map { it.server } + every.filter { placeOf(it.uri) == 2 }.map { srvOf(it.uri) }).distinct()
+                            if (netSel != null && netSel !in comps) LaunchedEffect(netSel) { netSel = null }
+                            if (comps.isNotEmpty()) {
+                                Spacer(Modifier.width(14.dp)); Box(Modifier.width(1.dp).height(18.dp).background(LocalContentColor.current.copy(alpha = 0.15f))); Spacer(Modifier.width(6.dp))
+                                if (comps.size > 1) SubTab("Everything", netSel == null, skin.fill) { netSel = null }
+                                comps.forEach { c ->
+                                    val reach = offlineNow.not() && (netBusy || scanned.any { srvOf(it.first) == c })
+                                    SubTab(volName("net:$c") + if (reach || netBusy) "" else " · not reachable", netSel == c, if (reach) skin.fill else dim, onHold = { renamingVol = "net:$c" }) { netSel = if (netSel == c) null else c }
                                 }
                             }
                         }
@@ -3675,6 +3742,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Line("File", it.name)
                     Line("Where", placeName(it.uri) + (if (it.dir.isNotBlank()) " · " + it.dir else ""))
                     ExtraFiles(it.uri)
+                    FlowRow(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        choicesFor(it, true).forEach { (t, act) -> Pill(t) { fileCard = null; act() } }
+                    }
                     if (reading) Text("Reading the file…", color = dim, fontSize = 13.sp)
                     else if (m == null) Text("Couldn't read what's inside this file.", color = dim, fontSize = 13.sp)
                 }
@@ -3751,7 +3821,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** A source's own name in the app: a drive, an app's folders (Paragon's long name, say), or this headset. */
     @Composable
     private fun VolRenameForm(v: String) {
-        val plain = if (v.isEmpty()) "This headset" else volNames[v] ?: "A drive"
+        val plain = when { v.isEmpty() -> "This headset"; v.startsWith("net:") -> netServers[v.removePrefix("net:")]?.label ?: "A computer"; else -> volNames[v] ?: volNames[v.substringBefore('#')] ?: "A drive" }
         var t by remember(v) { mutableStateOf(volName(v)) }
         fun done(n: String?) {
             volRenames = if (n.isNullOrBlank() || n.trim() == plain) volRenames - v else volRenames + (v to n.trim())
