@@ -23,6 +23,7 @@ import androidx.xr.runtime.math.Vector3
 import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.*
@@ -176,6 +177,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var keepFolders by mutableStateOf(setOf<String>())        // local folders that keep their folder structure
     private var groupFolders by mutableStateOf(setOf<String>())       // folders and network sources shown as one library folder of every movie inside
     private var libPath by mutableStateOf("")                         // which folder of the library is open
+    private var search by mutableStateOf("")                          // library search: every word has to be in the title or file name
+    private var searchOpen by mutableStateOf(false)                   // the search box shows only after the magnifier is tapped
+
+    /** Words to compare: lower case, with the dots, underscores and dashes of file names read as spaces. */
+    private fun words(t: String) = t.lowercase().replace(Regex("[._\\-\\[\\]()]+"), " ").split(' ').filter { it.isNotBlank() }
+    private fun matches(it: Item, q: List<String>): Boolean { val hay = (it.title + " " + it.name + " " + it.dir).lowercase().replace(Regex("[._\\-\\[\\]()/]+"), " "); return q.all { w -> hay.contains(w) } }
     // the network browser
     private var nvServer by mutableStateOf<Net.Server?>(null)
     private var nvShares by mutableStateOf<List<String>?>(null)
@@ -647,13 +654,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], userDir[u] ?: scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
         recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
-        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 }
+        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 &&
+            (settings.watchMask and watchBit(it)) != 0 && (settings.whereMask and (if (Net.isNet(Uri.parse(it.uri))) 2 else 1)) != 0 }
         return when (settings.sortBy) {
             1 -> vis.sortedBy { it.title.lowercase() }
             2 -> vis.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindOf(it.name)) }.thenBy { it.name.lowercase() })
             else -> vis.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
         }
     }
+
+    /** 1 new, 2 partly watched, 4 watched: for the library's watched filter. */
+    private fun watchBit(it: Item): Int = when { it.recent?.let { r -> r.positionMs > 0 } == true -> 2; it.recent != null -> 4; else -> 1 }
 
     private fun endSelect() { selecting = false; selected = emptySet(); selFolders = emptySet() }
 
@@ -1412,13 +1423,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val every = items()
         // folders from sources that keep their structure: show the ones at this level, and only the files that live here
         val here = libPath
-        val subs = every.filter { it.dir.isNotEmpty() && (here.isEmpty() || it.dir == here || it.dir.startsWith("$here/")) && it.dir != here }
+        // searching looks through the whole library (or private shelf), folders and all, and shows a flat list
+        val q = words(search)
+        val subs = if (q.isNotEmpty()) java.util.TreeMap<String, List<Item>>() else every.filter { it.dir.isNotEmpty() && (here.isEmpty() || it.dir == here || it.dir.startsWith("$here/")) && it.dir != here }
             .groupBy { (if (here.isEmpty()) it.dir else it.dir.removePrefix("$here/")).substringBefore('/') }
             .toSortedMap(String.CASE_INSENSITIVE_ORDER)
         // folders made in the app show even while they're empty
-        userPaths().filter { (here.isEmpty() && it.isNotEmpty()) || it.startsWith("$here/") }.map { (if (here.isEmpty()) it else it.removePrefix("$here/")).substringBefore('/') }
+        if (q.isEmpty()) userPaths().filter { (here.isEmpty() && it.isNotEmpty()) || it.startsWith("$here/") }.map { (if (here.isEmpty()) it else it.removePrefix("$here/")).substringBefore('/') }
             .forEach { if (it !in subs) subs[it] = emptyList() }
-        val all = every.filter { it.dir == here }
+        val all = if (q.isNotEmpty()) every.filter { matches(it, q) } else every.filter { it.dir == here }
         fun play(it: Item) = openUri(Uri.parse(it.uri), it.recent, true)
         fun details(it: Item) { if (it.name.endsWith(".iso", true)) openUri(Uri.parse(it.uri), it.recent, false) else fileCard = it }
         fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
@@ -1464,16 +1477,21 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Pill("Select all") { selected = all.map { it.uri }.toSet() }
                 Pill("Cancel") { endSelect() }
             } else Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                // kept small until wanted: a magnifier that opens into a search box, and a filter icon
+                if (searchOpen || search.isNotEmpty()) {
+                    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                    LaunchedEffect(Unit) { try { focus.requestFocus() } catch (e: Exception) { } }
+                    OutlinedTextField(search, { search = it }, Modifier.width(280.dp).focusRequester(focus), singleLine = true,
+                        placeholder = { Text(if (privateView) "Search the shelf" else "Search", fontSize = 14.sp) },
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp),
+                        leadingIcon = { Icon(Ic.search, null, tint = dim, modifier = Modifier.size(20.dp)) },
+                        trailingIcon = { Text("✕", Modifier.clickable { search = ""; searchOpen = false }.padding(10.dp), fontSize = 15.sp, color = dim) })
+                } else IconBtn(Ic.search, "Search", 44.dp, below = true) { searchOpen = true }
+                Spacer(Modifier.width(6.dp))
+                FilterMenu()
+                Spacer(Modifier.weight(1f))
                 Text("Sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Recent", "Name", "Type").forEachIndexed { v, n -> Pill(n, settings.sortBy == v) { applySettings(settings.copy(sortBy = v)) } } }
-                Spacer(Modifier.weight(1f))
-                Text("Show", color = dim, fontSize = 13.sp)
-                listOf("Discs" to 1, "3D" to 4, "VR" to 2, "2D" to 8).forEach { (n, bit) ->
-                    val on = settings.showMask and bit != 0
-                    Row(Modifier.clickable { applySettings(settings.copy(showMask = settings.showMask xor bit)) }.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = on, onCheckedChange = null, modifier = Modifier.padding(6.dp)); Text(n, fontSize = 14.sp)
-                    }
-                }
             }
             fun tap(it: Item) { if (selecting) selected = if (it.uri in selected) selected - it.uri else selected + it.uri else play(it) }
             fun hold(it: Item) { selecting = true; selected = selected + it.uri }
@@ -1511,10 +1529,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                 }
             }
-            if (all.isEmpty() && subs.isNotEmpty()) { }
+            if (q.isNotEmpty()) Text(if (all.isEmpty()) "Nothing matches \"${search.trim()}\"" + (if (filtersOn() > 0) " with these filters." else ".") else "${all.size} found", color = dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+            if (all.isEmpty() && (subs.isNotEmpty() || q.isNotEmpty())) { }
             else if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
                 else if (scanned.isEmpty() && recents.isEmpty()) "Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file."
-                else "Nothing to show with these boxes ticked.", color = dim)
+                else "Nothing to show with these filters. Filter → Show everything brings it all back.", color = dim)
             else if (settings.gallery) {
                 all.chunked(4).forEach { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1527,7 +1546,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text(status(it), color = dim, fontSize = 12.sp)
+                                Text(status(it) + if (q.isNotEmpty() && it.dir.isNotEmpty()) " · " + it.dir.replace("/", " › ") else "", color = dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -1540,7 +1559,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(status(it), color = dim, fontSize = 13.sp)
+                            Text(status(it) + if (q.isNotEmpty() && it.dir.isNotEmpty()) " · " + it.dir.replace("/", " › ") else "", color = dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (!selecting) IconBtn(Ic.info, "Details", 44.dp) { details(it) }
                     }
@@ -1706,6 +1725,38 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 Text("%+.1f s".format(s.subDelay), Modifier.width(58.dp), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 Pill("+0.1") { nudge(1) }; Pill("+0.5") { nudge(5) }
                 Text("↺", Modifier.clickable(enabled = s.subDelay != 0f) { applySettings(s.copy(subDelay = 0f)) }.padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 16.sp, color = if (s.subDelay != 0f) skin.fill else dim.copy(alpha = 0.3f))
+            }
+        }
+    }
+
+    /** How many of the library's filter groups leave something out. */
+    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7, settings.whereMask != 3).count { it }
+
+    /** The Filter button and its menu: kinds, watched state, and where the files are. */
+    @Composable
+    private fun FilterMenu() {
+        var open by remember { mutableStateOf(false) }
+        val n = filtersOn()
+        Box {
+            Row(Modifier.clip(RoundedCornerShape(10.dp)).background(if (n > 0) skin.fill.copy(alpha = 0.22f) else Color.Transparent).clickable { open = true }.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.filter, "Filter", tint = if (n > 0) skin.fill else dim, modifier = Modifier.size(20.dp))
+                if (n > 0) Text("  $n", fontSize = 14.sp, color = skin.fill)
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                val s = settings
+                @Composable fun Head(t: String) = Text(t, Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp), color = dim, fontSize = 12.sp)
+                @Composable fun Tick(label: String, on: Boolean, flip: () -> Settings) = DropdownMenuItem(
+                    text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = on, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text(label, fontSize = 14.sp) } },
+                    onClick = { applySettings(flip()) })
+                Head("Kind")
+                listOf("Discs" to 1, "3D" to 4, "VR" to 2, "2D" to 8).forEach { (l, b) -> Tick(l, s.showMask and b != 0) { settings.copy(showMask = settings.showMask xor b) } }
+                Head("Watched")
+                listOf("New" to 1, "Partly watched" to 2, "Watched" to 4).forEach { (l, b) -> Tick(l, s.watchMask and b != 0) { settings.copy(watchMask = settings.watchMask xor b) } }
+                Head("Where")
+                listOf("On the headset" to 1, "On the network" to 2).forEach { (l, b) -> Tick(l, s.whereMask and b != 0) { settings.copy(whereMask = settings.whereMask xor b) } }
+                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                DropdownMenuItem(text = { Text("Show everything", fontSize = 14.sp, color = if (n > 0) skin.fill else dim) }, enabled = n > 0,
+                    onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7, whereMask = 3)) })
             }
         }
     }
