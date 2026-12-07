@@ -2088,6 +2088,48 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** A small sample of a control theme in its own colours, shapes and font: a panel with a play button, a seek bar and the name. */
+    @Composable
+    private fun ThemePreview(style: Int, selected: Boolean, modifier: Modifier = Modifier) {
+        val k = skinFor(style)
+        Row(modifier.width(300.dp).height(60.dp).skinPanel(k, if (k === Skins[0]) 18.dp else k.radius.coerceAtMost(14.dp)).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (k.words) Text("[PLAY]", color = Color.Black, fontFamily = k.font, fontSize = 18.sp, maxLines = 1, softWrap = false, modifier = Modifier.background(k.fill).padding(horizontal = 4.dp))
+            else Box(Modifier.size(34.dp).skinFace(k, PLAY, k === Skins[0] || k.orb), contentAlignment = Alignment.Center) {
+                Icon(Ic.play, null, tint = k.accentFg, modifier = Modifier.size(16.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(StyleNames.getOrElse(style) { k.name }, color = k.fg, fontFamily = k.font, fontSize = 14.sp * k.fontScale.coerceAtMost(1.2f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(4.dp))
+                if (k.seek == SeekLook.ASCII) Text("[####------]", fontFamily = k.font, fontSize = 13.sp, color = k.fill, maxLines = 1, softWrap = false)
+                else androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(seekHeight(k, false))) { drawSeek(k, 0.4f) }
+            }
+            if (selected) Text("  ●", color = k.fill, fontSize = 14.sp)
+        }
+    }
+
+    /** Settings: the control theme, picked from a list of samples. */
+    @Composable
+    private fun ThemeChoice(s: Settings) {
+        var open by remember { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 20.dp)) {
+                Text("Theme", fontSize = 16.sp)
+                Text("How the player controls look, and the menus too if \"Theme the menus too\" is on.", color = dim, fontSize = 13.sp)
+            }
+            Box {
+                ThemePreview(s.barStyle, false, Modifier.clickable { open = true })
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    StyleNames.indices.forEach { v ->
+                        Box(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                            ThemePreview(v, v == s.barStyle, Modifier.clickable { open = false; applySettings(settings.copy(barStyle = v)) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /** A setting picked from a list: name and words on the left, the current choice as a button that opens the list. */
     @Composable
     private fun Choice(title: String, detail: String, options: List<Pair<String, String>>, value: String, pick: (String) -> Unit) {
@@ -2120,12 +2162,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 listOf("" to "File's own", "device" to "This device") + Lang.choices, s.prefAudio) { applySettings(settings.copy(prefAudio = it)) }
             Choice("Default subtitles", "Turned on when a disc or file starts, if it has them in this language (in the file, or a subtitle file named like movie.en.srt).",
                 listOf("" to "Off", "device" to "This device") + Lang.choices, s.prefSub) { applySettings(settings.copy(prefSub = it)) }
-            Text("Player controls", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
-            StyleNames.withIndex().chunked(4).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-                    row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } }
-                }
-            }
+            ThemeChoice(s)
             Toggle("Theme the menus too", "The library and settings wear the same look as the player controls. Off: plain menus, themed player only.", s.themeMenus) { applySettings(s.copy(themeMenus = it)) }
             Toggle("Easy controls", "", s.easyControls) { applySettings(s.copy(easyControls = it)) }
             Column(Modifier.padding(start = 4.dp, bottom = 8.dp)) {
