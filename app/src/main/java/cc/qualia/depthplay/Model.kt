@@ -31,16 +31,27 @@ fun parseDisc(json: String): Disc {
 }
 
 /** What a library entry is, going by its name: 0 disc image, 1 VR video, 2 3D video, 3 ordinary video. */
-fun kindOf(name: String): Int {
+fun kindOf(name: String): Int = kindMemo.getOrPut(name) {
+    // the library asks this for every title each time it redraws, so the answer is kept per name and the patterns built once
     val n = name.lowercase()
-    fun has(vararg t: String) = t.any { Regex("(^|[^a-z0-9])" + Regex.escape(it) + "([^a-z0-9]|$)").containsMatchIn(n) }
-    return when {
+    when {
         n.endsWith(".iso") -> 0
-        has("vr", "vr180", "180", "360", "180x180", "3dh", "fisheye") -> 1
-        has("3d", "anaglyph", "sbs", "hsbs", "fsbs", "h-sbs", "ou", "hou", "tab", "mvc", "spatial", "mv-hevc", "mvhevc") -> 2
+        vrWords.containsMatchIn(n) || vrStereo(n) || (vrAngles.containsMatchIn(n) && vrPacking.containsMatchIn(n)) -> 1
+        threeDWords.containsMatchIn(n) -> 2
         else -> 3
     }
 }
+private fun wordsRegex(vararg t: String) = Regex("(^|[^a-z0-9])(" + t.joinToString("|") { Regex.escape(it) } + ")([^a-z0-9]|$)")
+// A bare 180 or 360 isn't enough on its own (film names carry numbers: a runtime, a release group); it needs a VR word
+// or the way VR files name their eye layout (LR, TB, 3dh) next to it.
+private val vrWords = wordsRegex("vr", "vr360", "360x180", "fisheye")
+private val vr180Words = wordsRegex("vr180", "180x180", "180sbs", "sbs180", "180lr", "lr180", "180tb", "tb180", "3dh", "3dv", "mkx200", "mkx220")
+private val vrAngles = wordsRegex("180", "190", "200", "220", "360")
+private val vrPacking = wordsRegex("lr", "rl", "tb", "bt", "3dh", "3dv")
+/** A stereo VR180-style video (two eyes on a dome), by its name. */
+fun vrStereo(name: String): Boolean { val n = name.lowercase(); return vr180Words.containsMatchIn(n) || (vrAngles.containsMatchIn(n) && !n.contains("360") && vrPacking.containsMatchIn(n)) }
+private val threeDWords = wordsRegex("3d", "anaglyph", "sbs", "hsbs", "fsbs", "h-sbs", "ou", "hou", "tab", "mvc", "spatial", "mv-hevc", "mvhevc")
+private val kindMemo = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
 fun fmtTime(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
@@ -91,6 +102,19 @@ data class Settings(
     val watchMask: Int = 7,          // library filter by watched state: 1 new, 2 partly watched, 4 watched
     val whereMask: Int = 3,          // library filter by where the file is: 1 on the headset, 2 on the network  // look for a newer release on GitHub now and then (and offer it; Android asks before installing)
     val surround: Int = 0,           // surround tracks: 0 3D sound through the system's spatializer when it can take them, 1 always a stereo mix
+    val place: Int = 0,              // the library's tab: 0 all, 1 this headset, 2 network shares, 3 Plex
+    val versionRule: Int = 0,        // a movie in more than one place: 0 ask, 1 the newest resume point, 2 this headset first, 3 Plex first
+    val only3DLocal: Boolean = false, // 3D & VR only for what's on the headset (Plex keeps its own switch)
+    val only3DNet: Boolean = false,   // and for network shares
+    val coverLabels: Int = 0,        // the labels on covers: 0 words ("3D · MVC"), 1 colour dots only, 2 none
+    val filmsShows: Int = 0,         // the library shows 0 films and TV shows, 1 films only, 2 shows only
+    val autoNext: Boolean = true,    // at the end of an episode, the next one counts down and plays
+    val nextCountdown: Int = 10,     // seconds of that countdown
+    val nextAtCredits: Boolean = true, // start the countdown when the credits start (Plex marks them), not at the very end
+    val skipIntro: Int = 1,          // Plex's marked intros: 0 play them, 1 a Skip intro button, 2 skip them by themselves
+    val seekBack: Int = 10,          // seconds the back button jumps
+    val seekFwd: Int = 30,           // seconds the forward button jumps
+    val seekTap: Int = 10,           // seconds a double tap on a side, or a sideways two-finger scroll, jumps
 )
 
 /**
@@ -148,7 +172,7 @@ class Store(private val ctx: Context) {
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
                 .copy(prefAudio = o.optString("prefAudio", ""), prefSub = o.optString("prefSub", ""),
-                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), autoUpdate = o.optBoolean("autoUpdate", true), watchMask = o.optInt("watchMask", 7), whereMask = o.optInt("whereMask", 3))
+                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), autoUpdate = o.optBoolean("autoUpdate", true), watchMask = o.optInt("watchMask", 7), whereMask = o.optInt("whereMask", 3), place = o.optInt("place", 0), versionRule = o.optInt("versionRule", 0), only3DLocal = o.optBoolean("only3DLocal", false), only3DNet = o.optBoolean("only3DNet", false), coverLabels = o.optInt("coverLabels", 0), filmsShows = o.optInt("filmsShows", 0), autoNext = o.optBoolean("autoNext", true), nextCountdown = o.optInt("nextCountdown", 10), nextAtCredits = o.optBoolean("nextAtCredits", true), skipIntro = o.optInt("skipIntro", 1), seekBack = o.optInt("seekBack", 10), seekFwd = o.optInt("seekFwd", 30), seekTap = o.optInt("seekTap", 10))
         } catch (e: Exception) { Settings() }
     }
 
@@ -160,7 +184,7 @@ class Store(private val ctx: Context) {
             .put("alwaysResume", s.alwaysResume).put("keepOpened", s.keepOpened).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
             .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("followDim", s.followDim.toDouble()).put("anaType", s.anaType).put("anaMode2", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
-            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("autoUpdate", s.autoUpdate).put("watchMask", s.watchMask).put("whereMask", s.whereMask)
+            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("autoUpdate", s.autoUpdate).put("watchMask", s.watchMask).put("whereMask", s.whereMask).put("place", s.place).put("versionRule", s.versionRule).put("only3DLocal", s.only3DLocal).put("only3DNet", s.only3DNet).put("coverLabels", s.coverLabels).put("filmsShows", s.filmsShows).put("autoNext", s.autoNext).put("nextCountdown", s.nextCountdown).put("nextAtCredits", s.nextAtCredits).put("skipIntro", s.skipIntro).put("seekBack", s.seekBack).put("seekFwd", s.seekFwd).put("seekTap", s.seekTap)
         p.edit().putString("settings", o.toString()).apply()
     }
 
@@ -178,6 +202,14 @@ class Store(private val ctx: Context) {
         list.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
         p.edit().putString("recents", a.toString()).apply()
     }
+
+    /**
+     * How far into each title the viewer got, for every title (the recents list keeps only the last few): position and length
+     * in ms and when it was saved, so a resume point from Plex can be compared with one made here and the newer one used.
+     */
+    data class Progress(val pos: Long, val dur: Long, val at: Long, val watched: Boolean = false)
+    fun progress(): Map<String, Progress> = map("progress").mapNotNull { (k, v) -> v.split(',').let { f -> f[0].toLongOrNull()?.let { pos -> k to Progress(pos, f.getOrNull(1)?.toLongOrNull() ?: 0, f.getOrNull(2)?.toLongOrNull() ?: 0, f.getOrNull(3) == "1") } } }.toMap()
+    fun putProgress(m: Map<String, Progress>) = putMap("progress", m.mapValues { (_, v) -> "${v.pos},${v.dur},${v.at},${if (v.watched) 1 else 0}" })
 
     /** Things taken off the library, and things kept on the private shelf. Both are just lists of files; nothing is locked away. */
     /** Small per-file notes kept as JSON: library names the person chose, and each video file's 3D layout and eye order. */

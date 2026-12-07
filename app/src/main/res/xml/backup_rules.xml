@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Plex account's token stays on this headset: it isn't backed up, or copied to a new device. Everything else is. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="plex.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="plex.xml" />
+    </device-transfer>
+</data-extraction-rules>

@@ -85,7 +85,17 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - Library search and a filter menu, Back that steps back inside the app, tidier Settings with a theme picker that shows each theme
 
+## Done in 0.14.0
+
+- Plex: linking with a code, film and TV libraries, the original file played untouched, resume and watched synced both ways, 3D & VR only, quality away from home, Plex subtitles, skip intro
+- TV shows (Plex and S01E02-named files), the next episode playing by itself
+- Library tabs, Continue watching, versions of one film, labels on covers, Label as…, disc details, the More panel's fold-away sections
+
 ## Next
+
+- **A see-through glass theme** (0.14.1): translucent panels, soft rounded corners, gentle depth and highlights, the sleek floating-glass look of newer headsets, for the controls, the menus and the icon.
+- **Downloads and offline.** Download a film, a season or a show from Plex (or copy one from a share) to the headset, into a plain Movies/ISO Player folder named the way media apps expect. A downloaded title stays the same title: it keeps its place on the Plex tab and in Continue watching, plays from the headset when there's no network, and its resume point and watched mark go back to Plex once it can reach the server.
+- Versions for TV episodes (the same episode on Plex and a share shown once).
 
 - **HDR tone mapping options** for HDR10 and HLG files (Dolby Vision profile 5 already gets the app's own tone mapping), with a choice of curves, a brightness target and dithering so gradients don't band.
 
@@ -99,8 +109,8 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 ## Later
 
+- **A music visualizer.** Nostalgic, in the spirit of the old Windows Media Player and Xbox media player visualizers, for music files and for films' soundtracks, and in 3D around you.
 - **More network options.** FTP and WebDAV.
-- **Plex.** Bigger job. Browsing is easy enough, but getting it to hand over the original 3D file untouched is the real work.
 - Surround sound output instead of a stereo mixdown.
 
 ## Probably not

@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.xr.runtime.math.Vector3
 import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.layout
@@ -31,11 +32,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.imageResource
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -71,10 +78,17 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.13.3"
+private const val VERSION = "0.14.0"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
+
+/** Plex's colour: the Plex tab, its controls and anything that comes from a Plex server. */
+private val PlexAmber = Color(0xFFE5A00D)
+
+/** How far the tile being looked at has lifted (0..1), and where on it the gaze or pointer is (-1..1 each way). */
+private class Lift(val amount: Float, val x: Float, val y: Float)
+private val LocalLift = staticCompositionLocalOf { Lift(0f, 0f, 0f) }
 
 private data class Item(val uri: String, val name: String, val recent: Store.Recent?, val dir: String = "", val title: String = name.substringBeforeLast('.'))
 
@@ -179,10 +193,41 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var libPath by mutableStateOf("")                         // which folder of the library is open
     private var search by mutableStateOf("")                          // library search: every word has to be in the title or file name
     private var searchOpen by mutableStateOf(false)                   // the search box shows only after the magnifier is tapped
+    // ---- Plex (Plex.kt): titles from a Plex server sit in the library next to the headset's and the network's
+    private var plexTick by mutableStateOf(0)                         // bumped when Plex's list changes
+    private var plexBusy by mutableStateOf(false)
+    private var plexErr by mutableStateOf<String?>(null)
+    private var plexPin by mutableStateOf<Plex.Pin?>(null)             // the code shown while linking an account
+    private var plexSection by mutableStateOf("")                     // one Plex library picked on the Plex tab ("" all of them)
+    private var plexProbe by mutableStateOf(mapOf<String, String>())   // rating key -> what a look at the file found ("3D MVC", "flat")
+    private var progress by mutableStateOf(mapOf<String, Store.Progress>())
+    private var versionsFor by mutableStateOf<List<Item>?>(null)       // the "which version?" card
+    private var probeJob: Job? = null
+    private var disc3d by mutableStateOf(mapOf<String, String>())     // disc image -> "3D" or "2D" (read from its playlists; "3D!"/"2D!" set by hand)
+    private var fileOptsMap by mutableStateOf(mapOf<String, String>()) // video file -> "<layout>,<swap>", the 3D format picked for it
+    private var labelFor by mutableStateOf<List<Item>?>(null)
+    private var drawerSections by mutableStateOf(setOf("Picture"))     // the More panel's sections that are unfolded
+    private var holdMenu by mutableStateOf<Item?>(null)                // pinch-and-hold on a Continue watching film
+    private var showOpen by mutableStateOf<String?>(null)              // the TV show whose page is open (its key)          // the "what is it?" card for titles labelled wrong
+    private var plexLeft by mutableStateOf(0)                         // Plex titles still to be looked at for 3D
+    // covers: decoded once and kept (the library used to read every cover from disk again each time one arrived)
+    private val coverCache = object : android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(64 shl 20) {
+        override fun sizeOf(key: String, value: androidx.compose.ui.graphics.ImageBitmap) = value.width * value.height * 2
+    }
+    private val coverOpts = BitmapFactory.Options().apply { inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
+    /** A cover from disk at no more than about 640 wide (a disc's own cover can be full size). */
+    private fun decodeCover(f: java.io.File): androidx.compose.ui.graphics.ImageBitmap? {
+        val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }; BitmapFactory.decodeFile(f.path, b)
+        var sample = 1; while (b.outWidth / (sample * 2) >= 640) sample *= 2
+        return BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inPreferredConfig = coverOpts.inPreferredConfig; inSampleSize = sample })?.asImageBitmap()
+    }
+    private val coverWanted = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val coverGate = kotlinx.coroutines.sync.Semaphore(3)
 
     /** Words to compare: lower case, with the dots, underscores and dashes of file names read as spaces. */
-    private fun words(t: String) = t.lowercase().replace(Regex("[._\\-\\[\\]()]+"), " ").split(' ').filter { it.isNotBlank() }
-    private fun matches(it: Item, q: List<String>): Boolean { val hay = (it.title + " " + it.name + " " + it.dir).lowercase().replace(Regex("[._\\-\\[\\]()/]+"), " "); return q.all { w -> hay.contains(w) } }
+    private val wordBreaks = Regex("[._\\-\\[\\]()]+"); private val hayBreaks = Regex("[._\\-\\[\\]()/]+")
+    private fun words(t: String) = t.lowercase().replace(wordBreaks, " ").split(' ').filter { it.isNotBlank() }
+    private fun matches(it: Item, q: List<String>): Boolean { val hay = (it.title + " " + it.name + " " + it.dir).lowercase().replace(hayBreaks, " "); return q.all { w -> hay.contains(w) } }
     // the network browser
     private var nvServer by mutableStateOf<Net.Server?>(null)
     private var nvShares by mutableStateOf<List<String>?>(null)
@@ -284,6 +329,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         recents = store.recents()
         folders = store.folders()
         Net.load(this); netServers = Net.servers; netSources = Net.sources
+        Plex.load(this, VERSION); progress = store.progress(); plexProbe = store.map("plexProbe2"); disc3d = store.map("disc3d"); fileOptsMap = store.map("fileOpts")
         keepFolders = store.set("keepFolders"); groupFolders = store.set("groupFolders")
         names = store.map("names")
         userFolders = store.set("userFolders"); userDir = store.map("userDir")
@@ -321,6 +367,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         intent?.let { openFromApp(it) }
         try { java.io.File(cacheDir, "update.apk").delete() } catch (e: Exception) { }
         checkForUpdate()
+        if (Plex.linked) plexRefresh(false)
+        backfillLengths()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -338,7 +386,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (i.action != Intent.ACTION_VIEW) return
         val uri = i.data ?: return
         val nm = displayName(uri)
-        val type = i.type ?: contentResolver.getType(uri) ?: ""
+        val type = i.type ?: (if (uri.scheme == "http" || uri.scheme == "https") "" else contentResolver.getType(uri)) ?: ""
+        if (uri.scheme == "http" || uri.scheme == "https") {
+            if (playingTitle != null) stopPlayback()
+            privateView = false; libPath = ""; page = "library"; closeDisc(); message = null
+            startFile(uri, nm.ifBlank { "Video" }, recents.firstOrNull { it.uri == uri.toString() })
+            onceUri = if (settings.keepOpened) null else uri.toString()
+            return
+        }
         if (!nm.endsWith(".iso", true) && !store.isVideo(nm) && !type.startsWith("video/") && type != "application/x-iso9660-image" && type != "application/x-cd-image" && type != "application/vnd.efi.iso") {
             message = "ISO Player opens .iso disc images and video files. \"$nm\" isn't one of those."; return
         }
@@ -359,6 +414,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     override fun onStop() {
         super.onStop()
+        if (upNext != null) { upNextJob?.cancel(); upNext = null; upNextDeclined = true }
         if (playingTitle != null && isPlaying) { pbPlay(false); isPlaying = false }
         saveResume()
     }
@@ -377,7 +433,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     override fun onDoubleTap(zone: Int) {
         if (playingTitle == null) return
-        when (zone) { 0 -> { togglePlay(); xr.flash(if (isPlaying) 0 else 1, 0) }; -1 -> { seekTo(positionMs - 10_000); xr.flash(2, -1) }; else -> { seekTo(positionMs + 10_000); xr.flash(3, 1) } }
+        when (zone) { 0 -> { togglePlay(); xr.flash(if (isPlaying) 0 else 1, 0) }; -1 -> { seekTo(positionMs - settings.seekTap * 1000L); xr.flash(2, -1) }; else -> { seekTo(positionMs + settings.seekTap * 1000L); xr.flash(3, 1) } }
     }
 
     override fun onPlaced(distance: Float?, width: Float?, final: Boolean) {
@@ -398,6 +454,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun displayName(uri: Uri): String {
         if (Net.isNet(uri)) return Net.nameOf(uri)
+        if (Plex.isPlex(uri)) return Plex.nameOf(uri)
+        if (uri.scheme == "http" || uri.scheme == "https") return Uri.decode(uri.lastPathSegment ?: "")
         try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) return c.getString(0) ?: ""
@@ -410,6 +468,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (busy) return
         if (privateView && uri.toString() !in shelf) { shelf = shelf + uri.toString(); store.putSet("private", shelf) }
         val nm = displayName(uri)
+        if (Plex.isPlex(uri)) { closeDisc(); message = null; startPlex(uri, nm, resume); return }
         if (!nm.endsWith(".iso", true) && (store.isVideo(nm) || (!Net.isNet(uri) && (contentResolver.getType(uri) ?: "").startsWith("video/")))) { closeDisc(); message = null; startFile(uri, nm, resume); return }
         closeDisc()
         busy = true; message = null; page = "library"
@@ -417,7 +476,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val result = withContext(Dispatchers.IO) {
                 try {
                     try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-                    val pfd = try { openFd(uri) } catch (e: Exception) { return@withContext if (Net.isNet(uri)) "Couldn't open that over the network: " + Net.plain(e) else "Could not open that file." } ?: return@withContext "Could not open that file."
+                    val pfd = try { openFd(uri) } catch (e: Exception) { return@withContext if (Net.isNet(uri)) "Couldn't open that over the network: " + Net.plain(e) else if (e is java.io.FileNotFoundException) "Can't find that disc image any more. It may have been moved, renamed or deleted, or its drive isn't connected." else "Could not open that file." } ?: return@withContext "Could not open that file."
                     val h = Native.create()
                     if (!Native.open(h, pfd.detachFd(), cacheDir.absolutePath)) {
                         val err = Native.error(h); Native.destroy(h); return@withContext err.ifBlank { "Could not read this image." }
@@ -429,6 +488,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             busy = false
             if (result is Disc) {
+                noteDisc3d(uri.toString(), result)
                 val file = displayName(uri)
                 fileName = file
                 disc = result; discUri = uri
@@ -493,7 +553,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** Fills in missing thumbnails in the background: the cover a disc carries, or a frame from somewhere in a video. */
     private fun fetchCovers() {
         thumbJob?.cancel()
-        val list = (scanned + recents.map { it.uri to it.name }).distinctBy { it.first }
+        val list = (scanned + recents.map { it.uri to it.name }).filter { !Plex.isPlex(it.first) }.distinctBy { it.first }
         val tmp = java.io.File(cacheDir, "thumbs").apply { mkdirs() }
         thumbJob = lifecycleScope.launch(Dispatchers.IO) {
             var checked = store.set("coverDvChecked")
@@ -507,11 +567,35 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     if (dv5) { out.delete(); none.delete() }
                     checked = checked + u; store.putSet("coverDvChecked", checked)
                 }
+                // disc images: read once for whether they're 3D (the cover comes with it)
+                if (name.endsWith(".iso", true) && u !in disc3d) {
+                    val d = try { readDisc(Uri.parse(u), out, tmp) } catch (t: Throwable) { null }
+                    withContext(Dispatchers.Main) { if (d != null) noteDisc3d(u, d) else { disc3d = disc3d + (u to "?"); store.putMap("disc3d", disc3d) }; if (out.exists()) coverTick++ }
+                    if (d == null && !out.exists()) try { none.createNewFile() } catch (e: Exception) { }
+                    continue
+                }
                 if (out.exists() || none.exists()) continue
                 val ok = try { if (name.endsWith(".iso", true)) discCover(Uri.parse(u), out, tmp) else frameCover(Uri.parse(u), name, out) } catch (t: Throwable) { false }
                 if (ok) withContext(Dispatchers.Main) { coverTick++ } else try { none.createNewFile() } catch (e: Exception) { }
             }
         }
+    }
+
+    private fun noteDisc3d(u: String, d: Disc) {
+        val v = if (d.titles.getOrNull(d.main)?.is3D == true || d.titles.any { it.is3D && it.durationMs > 40 * 60_000 }) "3D" else "2D"
+        if (disc3d[u]?.endsWith("!") == true) return
+        if (disc3d[u] != v) { disc3d = disc3d + (u to v); store.putMap("disc3d", disc3d) }
+    }
+
+    /** Opens a disc image once to see whether its film is 3D (MVC), and takes its cover while it's open. */
+    private fun readDisc(uri: Uri, out: java.io.File, tmp: java.io.File): Disc? {
+        val pfd = openFd(uri) ?: return null
+        val h = Native.create()
+        try {
+            if (!Native.open(h, pfd.detachFd(), tmp.absolutePath)) return null
+            if (!out.exists()) try { Native.cover(h)?.let { out.writeBytes(it) } } catch (e: Exception) { }
+            return parseDisc(Native.describe(h))
+        } finally { Native.destroy(h) }
     }
 
     private fun discCover(uri: Uri, out: java.io.File, tmp: java.io.File): Boolean {
@@ -580,6 +664,291 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun openFd(uri: Uri): android.os.ParcelFileDescriptor? = if (Net.isNet(uri)) Net.openFd(this, uri) else contentResolver.openFileDescriptor(uri, "r")
 
     private fun netChanged() { netServers = Net.servers; netSources = Net.sources }
+
+    // ---- Plex
+
+    /** Reads the libraries and their titles again (and the server list with [all]), then brings in Plex's resume points. */
+    private var plexAgain = false
+    private fun plexRefresh(all: Boolean = true) {
+        if (!Plex.linked) return
+        if (plexBusy) { plexAgain = true; return }
+        plexBusy = true; plexErr = null
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (all || Plex.servers.isEmpty()) Plex.refreshServers()
+                    if (Plex.server != null) { Plex.refreshSections(); Plex.refreshTitles() }
+                }
+                mergePlexProgress()
+            } catch (e: Exception) { plexErr = e.message ?: e.javaClass.simpleName }
+            plexBusy = false; plexTick++
+            fetchCovers(); probePlex()
+            if (plexAgain) { plexAgain = false; plexRefresh(false) }
+        }
+    }
+
+    /** Plex's resume points and watched marks come in where they are newer than the ones kept here. */
+    private fun mergePlexProgress() {
+        if (!Plex.sync) return
+        val m = progress.toMutableMap()
+        for (t in Plex.titles) {
+            val u = Plex.uriOf(t); val mine = m[u]; val at = t.lastViewedAt * 1000
+            if (at <= 0 || (mine != null && mine.at >= at)) continue
+            m[u] = Store.Progress(t.viewOffset, t.durationMs, at, t.viewCount > 0 && t.viewOffset == 0L)
+        }
+        progress = m; store.putProgress(m)
+    }
+
+    /** Watched, or not (which also takes a film off Continue watching); Plex films are marked on the server too. */
+    private fun markWatched(items: List<Item>, watched: Boolean) {
+        var m = progress
+        for (it in items) {
+            m = m + (it.uri to Store.Progress(0, m[it.uri]?.dur ?: 0, System.currentTimeMillis(), watched))
+            if (Plex.isPlex(it.uri) && Plex.sync) { val u = it.uri; lifecycleScope.launch(Dispatchers.IO) { if (watched) Plex.scrobble(u) else Plex.unscrobble(u) } }
+        }
+        progress = m; store.putProgress(m)
+    }
+
+    private fun saveProgress(uri: String, pos: Long, dur: Long, watched: Boolean) {
+        val m = progress + (uri to Store.Progress(pos, dur, System.currentTimeMillis(), watched))
+        progress = m; store.putProgress(m)
+    }
+
+    /**
+     * Plex doesn't know which films are 3D, and a MakeMKV rip is often just "Film (2013).mkv". So each Plex title whose name,
+     * edition and labels say nothing gets one quick look at the start of its file (half a megabyte), once, and the answer is kept.
+     */
+    private fun probePlex() {
+        if (probeJob?.isActive == true) return
+        val todo = Plex.titles.filter { !it.isEpisode && it.clueKind == 3 && probeKey(it) !in plexProbe }
+        plexLeft = todo.size
+        if (todo.isEmpty()) return
+        probeJob = lifecycleScope.launch(Dispatchers.IO) {
+            val found = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val gate = kotlinx.coroutines.sync.Semaphore(3)
+            var flushed = System.currentTimeMillis()
+            // results go to the library a batch at a time, so it redraws every few seconds rather than once per film
+            suspend fun flush() {
+                val add = HashMap(found); found.keys.removeAll(add.keys)
+                if (add.isNotEmpty()) withContext(Dispatchers.Main) { plexProbe = plexProbe + add; store.putMap("plexProbe2", plexProbe); plexLeft = (plexLeft - add.size).coerceAtLeast(0) }
+            }
+            kotlinx.coroutines.coroutineScope {
+                for (t in todo) {
+                    while (playingTitle != null) delay(2000)
+                    gate.acquire()
+                    launch { try { Plex.playUrl(Plex.uriOf(t))?.let { u -> found[probeKey(t)] = Plex.probe(u.toString()) } } catch (e: Exception) { } finally { gate.release() } }
+                    if (System.currentTimeMillis() - flushed > 2500) { flush(); flushed = System.currentTimeMillis() }
+                }
+            }
+            flush()
+            withContext(Dispatchers.Main) { plexLeft = 0 }
+        }
+    }
+
+    /** A Plex cover, fetched when its tile first shows (not the whole library's at once), three at a time. */
+    private fun wantPlexCover(u: String) {
+        if (!coverWanted.add(u)) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val ok = coverGate.withPermitCompat {
+                val out = store.coverFile(u)
+                try { Plex.coverUrl(u)?.let { url -> val b = Plex.fetch(url); if (b.size > 256) { out.writeBytes(b); true } else false } ?: false } catch (t: Throwable) { false }
+            }
+            if (ok) withContext(Dispatchers.Main) { coverTick++ } else coverWanted.remove(u)
+        }
+    }
+    private suspend fun <T> kotlinx.coroutines.sync.Semaphore.withPermitCompat(f: suspend () -> T): T { acquire(); try { return f() } finally { release() } }
+
+    /** Gets a code from plex.tv and waits, until it runs out (15 minutes), for it to be typed in at plex.tv/link. */
+    private fun linkPlex() {
+        plexErr = null
+        lifecycleScope.launch {
+            val pin = try { withContext(Dispatchers.IO) { Plex.startPin() } } catch (e: Exception) { plexErr = "Couldn't reach plex.tv (" + (e.message ?: e.javaClass.simpleName) + ")"; return@launch }
+            plexPin = pin
+            val until = System.currentTimeMillis() + pin.expiresIn * 1000L
+            while (plexPin === pin && System.currentTimeMillis() < until) {
+                delay(2000)
+                val ok = try { withContext(Dispatchers.IO) { Plex.checkPin(pin) } } catch (e: Exception) { false }
+                if (ok) { plexPin = null; plexTick++; plexRefresh(true); return@launch }
+            }
+            if (plexPin === pin) plexPin = null
+        }
+    }
+
+    private fun startPlex(uri: Uri, name: String, resume: Store.Recent?, forceConvert: Boolean = false, startAt: Long? = null) {
+        busy = true
+        lifecycleScope.launch {
+            val u = uri.toString()
+            val at = startAt ?: if (settings.alwaysResume) resume?.positionMs ?: 0L else 0L
+            var conv = false; var kbps = 0
+            val src = withContext(Dispatchers.IO) {
+                val orig = Plex.playUrl(u)
+                val q = Plex.qualities.getOrNull(Plex.awayQuality)?.second ?: 0
+                if (orig != null && (forceConvert || (!Plex.atHome && q > 0))) { kbps = if (forceConvert) 0 else q; Plex.convertUrl(u, at, kbps)?.also { conv = true } ?: orig } else orig
+            }
+            busy = false
+            if (src == null) { message = "Couldn't reach the Plex server" + (Plex.server?.let { " (${it.name})" } ?: "") + ". Is it on, and on this network?"; return@launch }
+            convKbps = kbps; convOffset = if (conv) at else 0L
+            startFile(uri, name, if (conv) (resume?.copy(positionMs = 0) ?: resume) else resume, src)
+            if (conv) note(if (forceConvert) "The original won't play here, so Plex is converting it (in 2D)" else "Plex is converting this to ${Plex.qualities[Plex.awayQuality].first} while you're away")
+            launch(Dispatchers.IO) { val m = Plex.markers(u); withContext(Dispatchers.Main) { if (discUri == uri) curMarkers = m } }
+        }
+    }
+
+    /** The tab a title belongs on: 1 this headset, 2 network shares, 3 Plex. */
+    private fun placeOf(uri: String): Int = when { Plex.isPlex(uri) -> 3; Net.isNet(uri) -> 2; else -> 1 }
+    private fun placeName(uri: String): String = when (placeOf(uri)) {
+        3 -> "Plex · " + (Plex.server?.name ?: "")
+        2 -> netServers[uri.removePrefix("smb://").substringBefore('/')]?.label ?: "Network"
+        else -> "This headset"
+    }
+    /** The tab showing; Plex's falls back to All when no account is linked. */
+    private val place: Int get() = if (settings.place == 3 && (!Plex.linked || !Plex.showTab)) 0 else settings.place
+
+    /** Disc, VR, 3D or flat (as kindOf): Plex titles also go by their edition, labels, and what a look at the file found. */
+    private fun kindFor(it: Item): Int {
+        when (pickedLayout(it.uri)) { 0 -> {}; 1 -> return 3; 7, 8 -> return 1; else -> return 2 }
+        val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
+        if (t == null) return kindOf(it.name)
+        val k = t.clueKind; if (k != 3) return k
+        return when (plexProbe[probeKey(t)]?.substringBefore(' ')) { "3D" -> 2; "VR" -> 1; else -> 3 }
+    }
+    /** What a Plex title's 3D check is filed under: its server and its rating key (rating keys repeat across servers). */
+    private fun probeKey(t: Plex.Title) = Plex.serverId + "/" + t.rk
+
+    /** A flat film, or a disc whose film turned out 2D (a disc not read yet counts as 3D: this is a 3D disc player). */
+    private fun isFlat(it: Item): Boolean { val k = kindFor(it); return k == 3 || (k == 0 && disc3d[it.uri]?.startsWith("2D") == true) }
+
+    /** A Plex title whose name says nothing, not looked at yet. */
+    private fun checking(it: Item): Boolean = Plex.isPlex(it.uri) && Plex.titleOf(it.uri)?.let { t -> t.clueKind == 3 && probeKey(t) !in plexProbe } == true
+    /** What a title really is, in a word or two, for the tag on its tile ("3D · MVC", "VR · 180", "2D · DV"). */
+    private val tagCache = HashMap<String, String>()
+    private fun tagOf(it: Item): String {
+        val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
+        val key = it.uri + "|" + it.name + "|" + (t?.let { x -> plexProbe[probeKey(x)] } ?: "") + "|" + (disc3d[it.uri] ?: "") + "|" + pickedLayout(it.uri)
+        return tagCache.getOrPut(key) { makeTag(it, t) }
+    }
+    private fun makeTag(it: Item, t: Plex.Title?): String {
+        val clue = (t?.clues ?: it.name).lowercase()
+        fun has(vararg w: String) = w.any { x -> Regex("(^|[^a-z0-9])" + Regex.escape(x) + "([^a-z0-9]|$)").containsMatchIn(clue) }
+        val k = kindFor(it)
+        val detail = when {
+            has("mv-hevc", "mvhevc", "spatial") -> "MV-HEVC"
+            has("mvc") -> "MVC"
+            has("hsbs", "h-sbs", "half-sbs") -> "Half SBS"
+            has("sbs", "fsbs") -> "SBS"
+            has("hou", "h-ou", "half-ou", "htab") -> "Half OU"
+            has("ou", "tab") -> "OU"
+            has("vr180", "180") -> "180"
+            has("360") -> "360"
+            else -> t?.let { x -> plexProbe[probeKey(x)]?.substringAfter(' ', "") } ?: ""
+        }
+        val dv = if (has("dv", "dovi")) " · DV" else if (has("hdr", "hdr10", "hdr10+", "hdr10plus")) " · HDR" else ""
+        if (k == 0) return if (disc3d[it.uri]?.startsWith("3D") == true || ((disc3d[it.uri] == null || disc3d[it.uri] == "?") && has("3d", "mvc"))) "3D · Disc" else "Disc"
+        when (pickedLayout(it.uri)) { 1 -> return "2D"; 2 -> return "3D · SBS"; 3 -> return "3D · Half SBS"; 4 -> return "3D · OU"; 5 -> return "3D · Half OU"
+            6 -> return "3D · MV-HEVC"; 7 -> return "VR · 180 SBS"; 8 -> return "VR · 180 OU"; 9 -> return "3D · Anaglyph" }
+        return when (k) { 1 -> "VR"; 2 -> "3D"; else -> "2D" } + (if (detail.isNotEmpty()) " · $detail" else "") + dv
+    }
+
+    /** Where to start a title: the newest resume point known for it (made here, or come from Plex). */
+    private fun resumeFor(it: Item): Store.Recent? {
+        val p = progress[it.uri] ?: return it.recent
+        val r = it.recent
+        return Store.Recent(it.uri, it.name, r?.title ?: -1, if (p.watched) 0 else p.pos, r?.audio ?: 0, r?.sub ?: -1)
+    }
+    private fun playItem(it: Item, fromStart: Boolean = false) {
+        val r = resumeFor(it)
+        openUri(Uri.parse(it.uri), if (fromStart) r?.copy(positionMs = 0) ?: Store.Recent(it.uri, it.name, 0, 0, 0, -1) else r, true)
+    }
+
+    /** A film's name without the release details, so copies of it in different places can be matched up. */
+    private val junkWords = setOf("3d", "sbs", "hsbs", "fsbs", "half", "full", "ou", "hou", "tab", "htab", "mvc", "mv", "hevc", "mvhevc", "bluray", "blu", "ray", "bd", "bd3d",
+        "remux", "1080p", "2160p", "720p", "4k", "uhd", "x264", "x265", "h264", "h265", "avc", "hdr", "hdr10", "dv", "dovi", "atmos", "truehd", "dts", "hd", "ma", "iso",
+        "edition", "vr", "vr180", "180", "360", "proper", "repack", "extended", "imax", "the", "a")
+    private val yearRe = Regex("\\b(19[2-9]\\d|20[0-4]\\d)\\b"); private val titleBreaks = Regex("[._\\-\\[\\](){}:,'!]+")
+    private val wordsMemo = HashMap<String, Pair<String, String>>()
+    private fun movieWords(it: Item): Pair<String, String> {
+        val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
+        val raw = if (t != null) t.title + (if (t.year > 0) " ${t.year}" else "") else it.title
+        return wordsMemo.getOrPut(raw) {
+            val year = yearRe.find(raw)?.value ?: ""
+            val words = raw.lowercase().replace(titleBreaks, " ").split(' ').filter { w -> w.isNotBlank() }
+                .takeWhile { w -> w != year }.filter { w -> w !in junkWords }
+            words.joinToString(" ") to year
+        }
+    }
+    /** Titles grouped by film: one entry per film, its copies (versions) together, in the order the list had them. */
+    private fun versionGroups(list: List<Item>): List<List<Item>> {
+        class G(var year: String, val items: MutableList<Item>)
+        val out = ArrayList<G>(); val byWords = HashMap<String, MutableList<G>>()
+        for (it in list) {
+            val (w, y) = movieWords(it)
+            if (w.isEmpty()) { out.add(G("", mutableListOf(it))); continue }
+            // same words; years must agree when both are known
+            val same = byWords.getOrPut(w) { mutableListOf() }
+            val g = same.firstOrNull { g -> y.isEmpty() || g.year.isEmpty() || g.year == y }
+            if (g != null) { g.items.add(it); if (g.year.isEmpty()) g.year = y }
+            else G(y, mutableListOf(it)).also { n -> out.add(n); same.add(n) }
+        }
+        return out.map { it.items }
+    }
+    /** Plays a film; with copies in more than one place it asks which, or follows the rule set in Settings. */
+    private fun playGroup(g: List<Item>) {
+        if (g.size == 1) { playItem(g[0]); return }
+        when (settings.versionRule) {
+            1 -> playItem(g.maxByOrNull { progress[it.uri]?.at ?: 0 } ?: g[0])
+            2 -> playItem(g.firstOrNull { placeOf(it.uri) == 1 } ?: g.firstOrNull { placeOf(it.uri) == 2 } ?: g[0])
+            3 -> playItem(g.firstOrNull { placeOf(it.uri) == 3 } ?: g[0])
+            else -> versionsFor = g
+        }
+    }
+
+    /** What went wrong when a file won't play, in words (the details stay in the log). */
+    private fun plainError(e: PlaybackException, name: String, uri: Uri): String {
+        val plex = Plex.isPlex(uri); val net = Net.isNet(uri)
+        val missing = generateSequence(e as Throwable) { it.cause }.take(8).any { c -> c is java.io.FileNotFoundException || (c.message ?: "").contains("NOT_FOUND") }
+        return when (if (missing) PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND else e.errorCode) {
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "Can't find $name any more. It may have been moved, renamed or deleted" + (if (net) ", or the computer it's on is off." else ", or its drive isn't connected.")
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> if (plex) "The Plex server doesn't have $name where it used to. Sync Plex (tap the sync line on the Plex tab) and try again." else "The server wouldn't hand over $name."
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "Couldn't reach " + (if (plex) "the Plex server" else if (net) "the computer $name is on" else "$name") + ". Check the network, and that it's switched on."
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "ISO Player isn't allowed to read $name any more. Add its folder again."
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED, PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> "$name is in a format this headset can't play."
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED, PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> "$name looks damaged, or isn't a kind of file the player can read."
+            else -> "Couldn't play $name (" + e.errorCodeName.removePrefix("ERROR_CODE_").lowercase().replace('_', ' ') + ")."
+        }
+    }
+
+    /** Lengths for resume points saved before the app kept them, so their covers get a bar (video files; discs get one when next played). */
+    private fun backfillLengths() {
+        val todo = recents.withIndex().filter { (_, r) -> r.positionMs > 0 && !r.name.endsWith(".iso", true) && !Plex.isPlex(r.uri) && !r.uri.startsWith("http") && (progress[r.uri]?.dur ?: 0L) <= 0 }
+        if (todo.isEmpty()) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val add = HashMap<String, Store.Progress>()
+            for ((i, r) in todo) {
+                val dur = try {
+                    val m = android.media.MediaMetadataRetriever(); val u = Uri.parse(r.uri)
+                    val fd = if (Net.isNet(u)) Net.openFd(this@MainActivity, u) else null
+                    try { if (fd != null) m.setDataSource(fd.fileDescriptor) else m.setDataSource(this@MainActivity, u); m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L }
+                    finally { m.release(); try { fd?.close() } catch (e: Exception) { } }
+                } catch (t: Throwable) { 0L }
+                // older than any real save, in the recents' own order, so a newer resume point from anywhere still wins
+                if (dur > 0) add[r.uri] = Store.Progress(r.positionMs, dur, 1L + (recents.size - i))
+            }
+            if (add.isNotEmpty()) withContext(Dispatchers.Main) { val m = progress + add.filterKeys { k -> (progress[k]?.dur ?: 0L) <= 0 }; progress = m; store.putProgress(m) }
+        }
+    }
+
+    private fun openWeb(url: String) {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) } catch (e: Exception) { message = "No web browser here to open $url." }
+    }
+
+    private fun fmtLeft(ms: Long): String { val m = (ms / 60_000).coerceAtLeast(1); return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min" }
+
+    private fun ago(ms: Long): String {
+        if (ms <= 0) return "never"
+        val m = (System.currentTimeMillis() - ms) / 60_000
+        return when { m < 1 -> "just now"; m < 60 -> "$m min ago"; m < 1440 -> "${m / 60} h ago"; else -> "${m / 1440} days ago" }
+    }
 
     private fun addSource(src: Net.Source) {
         Net.putSource(this, src); netChanged()
@@ -653,18 +1022,34 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val byUri = recents.associateBy { it.uri }; val byName = recents.associateBy { it.name }
         val out = scanned.map { (u, n) -> Item(u, n, byUri[u] ?: byName[n], userDir[u] ?: scanDirs[u] ?: "", names[u] ?: n.substringBeforeLast('.')) }.toMutableList()
         val names = scanned.map { it.second }.toSet(); val uris = scanned.map { it.first }.toSet()
-        recents.filter { it.uri !in uris && it.name !in names }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
-        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindOf(it.name)) and 1) == 1 &&
-            (settings.watchMask and watchBit(it)) != 0 && (settings.whereMask and (if (Net.isNet(Uri.parse(it.uri))) 2 else 1)) != 0 }
+        recents.filter { it.uri !in uris && it.name !in names && !Plex.isPlex(it.uri) }.forEach { out.add(Item(it.uri, it.name, it, userDir[it.uri] ?: "", this.names[it.uri] ?: it.name.substringBeforeLast('.'))) }
+        // Plex titles from the libraries picked on the Network page
+        if (Plex.linked && plexTick >= 0) {
+            val asFolder = Plex.asFolder; val secName = Plex.sections.associate { it.key to it.title }
+            Plex.titles.forEach { t -> val u = Plex.uriOf(t)
+                out.add(Item(u, t.name, byUri[u], userDir[u] ?: (if (t.section in asFolder) secName[t.section] ?: "Plex" else ""),
+                    this.names[u] ?: if (t.isEpisode) "${t.show} · S${t.season} · E${t.ep} · ${t.title}" else (t.title + if (t.year > 0) " (${t.year})" else ""))) }
+        }
+        // 3D & VR only keeps flat Plex films out (search still finds them); ones not looked at yet show once they turn out 3D
+        val only3D = Plex.only3D && search.isBlank()
+        val onlyLocal = settings.only3DLocal && search.isBlank(); val onlyNet = settings.only3DNet && search.isBlank()
+        val vis = out.filter { it.uri !in hidden && (it.uri in shelf) == privateView && ((settings.showMask shr kindFor(it)) and 1) == 1 &&
+            (settings.watchMask and watchBit(it)) != 0 && (privateView || place == 0 || placeOf(it.uri) == place) &&
+            (!(placeOf(it.uri) == 1 && onlyLocal || placeOf(it.uri) == 2 && onlyNet) || !isFlat(it) || isEp(it)) &&
+            (!Plex.isPlex(it.uri) || ((!only3D || kindFor(it) != 3 || isEp(it)) && (plexSection.isEmpty() || place != 3 || privateView || Plex.titleOf(it.uri)?.section == plexSection))) }
+        val uniq = vis.distinctBy { it.uri }
         return when (settings.sortBy) {
-            1 -> vis.sortedBy { it.title.lowercase() }
-            2 -> vis.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindOf(it.name)) }.thenBy { it.name.lowercase() })
-            else -> vis.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenBy { it.name.lowercase() })
+            1 -> uniq.sortedBy { it.title.lowercase() }
+            2 -> uniq.sortedWith(compareBy<Item> { listOf(0, 2, 1, 3).indexOf(kindFor(it)) }.thenBy { it.name.lowercase() })
+            else -> uniq.sortedWith(compareBy<Item> { val i = recents.indexOf(it.recent); if (i < 0) Int.MAX_VALUE else i }.thenByDescending { progress[it.uri]?.at ?: 0L }.thenBy { it.name.lowercase() })
         }
     }
 
     /** 1 new, 2 partly watched, 4 watched: for the library's watched filter. */
-    private fun watchBit(it: Item): Int = when { it.recent?.let { r -> r.positionMs > 0 } == true -> 2; it.recent != null -> 4; else -> 1 }
+    private fun watchBit(it: Item): Int {
+        progress[it.uri]?.let { p -> return if (p.pos > 0) 2 else if (p.watched) 4 else 1 }
+        return when { it.recent?.let { r -> r.positionMs > 0 } == true -> 2; it.recent != null -> 4; else -> 1 }
+    }
 
     private fun endSelect() { selecting = false; selected = emptySet(); selFolders = emptySet() }
 
@@ -829,7 +1214,23 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun saveFileOpts() {
         val u = discUri?.toString() ?: return
         val all = store.map("fileOpts")
-        store.putMap("fileOpts", if (fileLayout == 0 && !fileSwap) all - u else all + (u to "$fileLayout,${if (fileSwap) 1 else 0}"))
+        val m = if (fileLayout == 0 && !fileSwap) all - u else all + (u to "$fileLayout,${if (fileSwap) 1 else 0}")
+        store.putMap("fileOpts", m); fileOptsMap = m
+    }
+
+    /** The 3D format picked by hand for a video file (0: none, go by the name). */
+    private fun pickedLayout(uri: String): Int = fileOptsMap[uri]?.substringBefore(',')?.toIntOrNull() ?: 0
+
+    /** Sets what titles are, by hand: a 3D format for video files, 3D or 2D for discs (code 0 goes back to working it out). */
+    private fun labelAs(items: List<Item>, code: Int) {
+        var m = fileOptsMap; var d = disc3d
+        for (it in items) {
+            if (it.name.endsWith(".iso", true)) { d = when (code) { 0 -> d - it.uri; 2 -> d + (it.uri to "3D!"); else -> d + (it.uri to "2D!") } }
+            else { val swap = m[it.uri]?.substringAfter(',', "0") == "1"; m = if (code == 0 && !swap) m - it.uri else m + (it.uri to "$code,${if (swap) 1 else 0}") }
+        }
+        fileOptsMap = m; store.putMap("fileOpts", m); disc3d = d; store.putMap("disc3d", d)
+        labelFor = null; endSelect()
+        if (items.any { it.name.endsWith(".iso", true) } && code == 0) fetchCovers()
     }
 
     private fun resolvedLayout(): Int = if (fileLayout != 0) fileLayout else guessLayout(fileName, vidW, vidH, vidMv)
@@ -840,7 +1241,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val shape = if (vidH > 0) vidW.toFloat() / vidH else 0f
         return when {
             has("anaglyph") -> 9
-            has("vr180", "180x180", "180", "180sbs", "3dh") -> if (has("ou", "tab", "3dv") || shape in 0.01f..1.2f) 8 else 7
+            vrStereo(name) -> if (has("ou", "tab", "3dv", "tb", "bt") || shape in 0.01f..1.2f) 8 else 7
+            has("180") && vidH >= 1440 && shape in 1.9f..2.1f -> 7
+            has("180") && vidW >= 1440 && shape in 0.9f..1.1f -> 8
             vidMv -> 6
             has("hsbs", "h-sbs", "half-sbs", "halfsbs") -> 3
             has("hou", "h-ou", "htab", "half-ou", "halfou") -> 5
@@ -908,7 +1311,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
-    private fun startFile(uri: Uri, name: String, resume: Store.Recent?) {
+    private fun startFile(uri: Uri, name: String, resume: Store.Recent?, src: Uri = uri) {
+        converting = Plex.isPlex(uri) && (src.path ?: "").contains("/transcode/universal/")
+        if (!converting) convOffset = 0
+        resetNextUp()
         if (!xr.available) { message = "This needs an Android XR device to show the 3D screen."; return }
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
         val r = resume ?: store.recents().firstOrNull { it.uri == uri.toString() || it.name == name }
@@ -921,11 +1327,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         loadAudioDelay()
         val p = ExoPlayer.Builder(this, rf).apply {
             // MP4s get the 3D fixes (ThreeD.kt): stereo view flags some files leave empty, and Dolby Vision 3D read as MV-HEVC
-            val net = Net.isNet(uri)
+            val net = Net.isNet(src)
+            val web = src.scheme == "http" || src.scheme == "https"
             val source: androidx.media3.datasource.DataSource.Factory = if (net) Net.Factory() else androidx.media3.datasource.DefaultDataSource.Factory(this@MainActivity)
             val mp4 = listOf(".mp4", ".m4v", ".mov").any { name.endsWith(it, true) }
             setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(if (mp4) StereoFixDataSource.Factory(source) else source, ThreeDExtractors()))
-            if (net) {
+            if (net || web) {
                 // a bigger buffer (in bytes) for a share: the default 144 MB is under 5 s of an 8K VR180 file at 240 Mb/s,
                 // too little to ride out a Wi-Fi dip. Fits in the large heap the manifest asks for.
                 setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder().setTargetBufferBytes(256 shl 20).build())
@@ -984,12 +1391,22 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (exo !== p) return
-                if (state == Player.STATE_READY && p.duration > 0 && playingTitle?.durationMs != p.duration) playingTitle = playingTitle?.copy(durationMs = p.duration)
-                if (state == Player.STATE_ENDED) { store.remember(Store.Recent(uri.toString(), name, 0, 0, 0, -1)); recents = store.recents(); stopPlayback() }
+                val d = if (converting) Plex.titleOf(uri.toString())?.durationMs ?: p.duration else p.duration
+                if (state == Player.STATE_READY && d > 0 && playingTitle?.durationMs != d) playingTitle = playingTitle?.copy(durationMs = d)
+                if (state == Player.STATE_ENDED) {
+                    store.remember(Store.Recent(uri.toString(), name, 0, 0, 0, -1)); recents = store.recents()
+                    // an episode: the next one counts down (unless that's switched off, or it's already counting from the credits)
+                    if (upNext == null && !(settings.autoNext && !upNextDeclined && startUpNext())) stopPlayback()
+                }
             }
             override fun onPlayerError(e: PlaybackException) {
                 android.util.Log.e("isoplayer", "playback error in $name: ${e.errorCodeName}", e)
-                if (exo === p) { stopPlayback(); message = "Couldn't play $name (${e.errorCodeName}${e.cause?.let { c -> ": " + (c.message ?: c.javaClass.simpleName).take(120) } ?: ""})." }
+                if (exo === p) {
+                    if (Plex.isPlex(uri) && !converting && Plex.convertOnFail && (e.errorCode / 1000 == 3 || e.errorCode / 1000 == 4)) {
+                        val at = p.currentPosition; stopPlayback(); message = null
+                        startPlex(uri, name, Store.Recent(uri.toString(), name, 0, at, 0, -1), forceConvert = true, startAt = at)
+                    } else { stopPlayback(); message = plainError(e, name, uri) }
+                }
             }
             override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
                 if (exo === p && (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)) android.util.Log.i("isoplayer", "position: ${old.positionMs} -> ${new.positionMs} ms (reason $reason)")
@@ -1004,7 +1421,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         p.setVideoFrameMetadataListener(DvTap.frameListener)
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         extSubs = emptyList(); fileFps = 23.976
-        p.setMediaItem(MediaItem.fromUri(uri)); p.prepare()
+        p.setMediaItem(MediaItem.fromUri(src)); p.prepare()
         loadExtSubs(uri, name)
         val start = if (settings.alwaysResume) r?.positionMs ?: 0 else 0
         if (start > 0) p.seekTo(start)
@@ -1079,7 +1496,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun showPop(n: Int) {
         pop = n; popTouch++
         if (n != 0 && drawerOpen && !xr.drawerDetached) drawerOpen = false
-        xr.barExtra = if (n != 0) XrScreen.POP_H else 0
+        xr.barExtra = if (n != 0 || upNext != null || skipIntroAt != null) XrScreen.POP_H else 0
+        if (playingTitle != null) xr.placeControls(controlsShown, drawerOpen)
+    }
+
+    /** Next-up and Skip intro get the row above the bar (where the little sliders go), so they never sit on the controls. */
+    private fun nextUpRoom() {
+        val on = upNext != null || skipIntroAt != null
+        if (on && drawerOpen && !xr.drawerDetached) drawerOpen = false
+        if (on && !controlsShown) controlsShown = true
+        xr.barExtra = if (on || pop != 0) XrScreen.POP_H else 0
         if (playingTitle != null) xr.placeControls(controlsShown, drawerOpen)
     }
 
@@ -1137,22 +1563,34 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
-    private fun saveResume() {
+    private fun saveResume(stopped: Boolean = false, finished: Boolean = false) {
         val t = playingTitle ?: return
         val uri = discUri ?: return
-        val pos = exo?.currentPosition ?: if (engine != 0L) Native.position(engine) else positionMs
+        val pos = exo?.currentPosition?.plus(convOffset) ?: if (engine != 0L) Native.position(engine) else positionMs
         store.remember(Store.Recent(uri.toString(), fileName.ifBlank { discName }, t.index, if (pos > t.durationMs - 120_000) 0 else pos, audioIdx, subIdx))
         recents = store.recents()
+        // the newer, fuller record: every title, with its length (for the bars on the covers) and when it was made
+        val dur = if (converting) Plex.titleOf(uri.toString())?.durationMs?.takeIf { it > 0 } ?: t.durationMs else exo?.duration?.takeIf { it > 0 } ?: t.durationMs
+        if (dur > 0) {
+            val done = finished || pos > dur - 120_000
+            saveProgress(uri.toString(), if (done) 0 else pos, dur, done)
+            if (Plex.isPlex(uri)) {
+                val u = uri.toString(); val st = if (stopped) "stopped" else if (isPlaying && Plex.nowPlaying) "playing" else "paused"
+                if (stopped || Plex.nowPlaying) lifecycleScope.launch(Dispatchers.IO) { Plex.timeline(u, st, pos, dur); if (done && stopped) Plex.scrobble(u) }
+            }
+        }
     }
 
-    private fun stopPlayback() {
+    private fun stopPlayback(finished: Boolean = false) {
         if (playingTitle == null) return
         gazing = false; gazeJob?.cancel(); gazeJob = null; xr.onDrop = null
         subJob?.cancel(); subJob = null; extIdx = -1; extSubs = emptyList(); extCues = emptyList(); setCue("")
         xr.setHands(false); xr.resetDome()
         stopFollowing(false)
         pop = 0; xr.barExtra = 0
-        saveResume()
+        saveResume(true, finished)
+        if (converting) { val sess = Plex.convertSession; lifecycleScope.launch(Dispatchers.IO) { Plex.stopConvert(sess) } }
+        converting = false; convOffset = 0; resetNextUp()
         exo?.let { it.clearVideoSurface(); it.release() }; exo = null; screenReady = false
         gl?.release(); gl = null; fileApp = false; domeMoved = false
         xr.cutout = false; xr.onPickTap = null; picking = false; pendingSeek = null
@@ -1186,7 +1624,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val now = System.currentTimeMillis()
         if (now - lastScroll < 350 || playingTitle == null) return
         if (kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f) { lastScroll = now + 400; if (dy < 0 && following) toggleFollow() else if (dy > 0 && !following) toggleFollow() }
-        else if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) { lastScroll = now; seekTo(positionMs + if (dx > 0) 10_000 else -10_000) }
+        else if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) { lastScroll = now; seekTo(positionMs + if (dx > 0) settings.seekTap * 1000L else -settings.seekTap * 1000L) }
     }
 
     private fun togglePlay() { if (playingTitle == null) return; isPlaying = !isPlaying; pbPlay(isPlaying) }
@@ -1266,6 +1704,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun seekTo(ms: Long) {
         val t = playingTitle ?: return
         val target = ms.coerceIn(0, (t.durationMs - 2000).coerceAtLeast(0))
+        if (converting) { reconvert(target); return }
         exo?.let { android.util.Log.i("isoplayer", "seek: to $target ms from ${it.currentPosition}, seekable=${it.isCurrentMediaItemSeekable}, duration ${it.duration}") }
         resumeTarget = null
         exo?.let {
@@ -1286,11 +1725,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Root() {
         val t = playingTitle
         // Back: one step back inside the app (settings, network, a disc, a folder, search, the private shelf) before it ever leaves
-        androidx.activity.compose.BackHandler(enabled = t == null && (page != "library" || disc != null || selecting || searchOpen || search.isNotEmpty() || libPath.isNotEmpty() || privateView || fileCard != null || folderDialog != null)) {
+        androidx.activity.compose.BackHandler(enabled = t == null && (page != "library" || disc != null || showOpen != null || selecting || searchOpen || search.isNotEmpty() || libPath.isNotEmpty() || privateView || fileCard != null || folderDialog != null)) {
             when {
                 fileCard != null -> fileCard = null
                 folderDialog != null -> folderDialog = null
+                page == "library" && showOpen != null -> showOpen = null
                 page == "network" -> nvUp()
+                page == "plex" -> page = "settings"
                 page != "library" -> page = "library"
                 disc != null -> closeDisc()
                 selecting -> endSelect()
@@ -1314,7 +1755,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         resumeTarget?.let { rt -> if (canSeek) { resumeTarget = null; if (kotlin.math.abs(x.currentPosition - rt) > 15_000 && pendingSeek == null) { android.util.Log.i("isoplayer", "resume: was at ${x.currentPosition} ms, going back to $rt"); x.seekTo(rt) } } }
                         if (ps != null && canSeek) { pendingSeek = null; android.util.Log.i("isoplayer", "seek: held seek to $ps ms done"); x.seekTo(ps); barNote = null }
                         else if (ps != null && System.currentTimeMillis() - fileStart > 45_000) { pendingSeek = null; note("This file has no seek index, so it can't jump around. Remuxing it (MKVToolNix) adds one.") }
-                        positionMs = pendingSeek ?: x.currentPosition
+                        positionMs = pendingSeek ?: (x.currentPosition + convOffset)
+                        if (tick % 2 == 0) watchMarkers(positionMs)
                         if (settings.showStats) { stats = "{}"; diag = xr.diagnostics(); statTick++ }
                         if (tick % 20 == 0) perfSample(x)
                         if (++tick % 40 == 0) saveResume(); continue
@@ -1349,10 +1791,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Column {
                         TitleBar(k, "")
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
-                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
+                            Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "plex") PlexSettingsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
                             renaming?.let { RenameForm(it) }
                             fileCard?.let { FileCard(it) }
+                            versionsFor?.let { VersionsCard(it) }
+                            labelFor?.let { LabelCard(it) }
+                            holdMenu?.let { HoldMenu(it) }
                             folderDialog?.let { FolderDialog(it) }
                         }
                     }
@@ -1411,26 +1856,652 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun Header(trailing: @Composable RowScope.() -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            // tapping the icon swaps between the library and the private shelf; nothing lights up to give it away
+            AppIcon(Modifier.size(52.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { privateView = !privateView; endSelect() })
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                // tapping the name swaps between the library and the private shelf; nothing lights up to give it away
-                Text("ISO Player", fontSize = 30.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { privateView = !privateView; endSelect() })
-                Text(if (privateView) "Private shelf" else "MVC 3D .iso Player", color = dim, fontSize = 15.sp)
+                Text("ISO Player", fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                Text(if (privateView) "Private shelf" else "XR Media Player", color = dim, fontSize = 15.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), content = trailing)
         }
     }
 
+    /** The app's icon in the current theme's colours (each theme has its own, drawn from the launcher icon's pixel art). */
+    private fun themeIcon(style: Int): Int = when (StyleNames.getOrNull(style)) {
+        "Timeline" -> R.drawable.theme_icon_timeline
+        "95 Charcoal" -> R.drawable.theme_icon_95_charcoal
+        "System 7" -> R.drawable.theme_icon_system_7
+        "Vista Smoke" -> R.drawable.theme_icon_vista_smoke
+        "Terminal" -> R.drawable.theme_icon_terminal
+        "Mini player" -> R.drawable.theme_icon_mini_player
+        "Black glass" -> R.drawable.theme_icon_black_glass
+        "Glass taskbar" -> R.drawable.theme_icon_glass_taskbar
+        else -> R.drawable.theme_icon_console_strip
+    }
+
     @Composable
-    private fun Cover(uri: String, name: String, modifier: Modifier) {
-        val bmp = remember(uri, recents, coverTick) { try { store.coverFile(uri).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } } catch (e: Exception) { null } }
-        Box(modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xFF1A2130)), contentAlignment = Alignment.Center) {
-            if (bmp != null) Image(bmp.asImageBitmap(), name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+    private fun AppIcon(modifier: Modifier) {
+        // pixel art: drawn without smoothing so its pixels stay crisp
+        Image(androidx.compose.ui.graphics.ImageBitmap.imageResource(themeIcon(settings.barStyle)), "ISO Player", modifier, contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+    }
+
+    @Composable
+    private fun Cover(uri: String, name: String, modifier: Modifier, item: Item? = null, versions: Int = 1, lift: Boolean = true) {
+        val tick = coverTick
+        var bmp by remember(uri, if (Plex.isPlex(uri)) Plex.coverKind else 0) { mutableStateOf(coverCache.get(uri)) }
+        LaunchedEffect(uri, tick) {
+            if (bmp != null) return@LaunchedEffect
+            val f = store.coverFile(uri)
+            val b = withContext(Dispatchers.IO) { try { if (f.exists()) decodeCover(f) else null } catch (e: Exception) { null } }
+            if (b != null) { coverCache.put(uri, b); bmp = b } else if (Plex.isPlex(uri) || uri.startsWith("show://plex:")) wantPlexCover(uri)
+        }
+        val l = LocalLift.current
+        Box((if (lift) modifier.lifted(l, RoundedCornerShape(12.dp)) else modifier).clip(RoundedCornerShape(12.dp)).background(Color(0xFF1A2130)), contentAlignment = Alignment.Center) {
+            val b = bmp
+            if (b != null) Image(b, name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else Text(name.removeSuffix(".iso").take(28), Modifier.padding(10.dp), color = Color(0xFF8EA0BD), fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (item != null) {
+                // what the file really is (nothing for a plain flat film), and how many copies there are
+                val k = kindFor(item); val tag = tagOf(item)
+                if (settings.coverLabels == 0) Row(Modifier.align(Alignment.TopStart).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (k != 3) Chip(tag, kindColor(k)) else if (tag != "2D") Chip(tag.removePrefix("2D · "))
+                    if (versions > 1) Chip("$versions versions")
+                } else if (settings.coverLabels == 1) {
+                    // just colours: the kind, then Dolby Vision or HDR, and the number of versions
+                    val dots = listOfNotNull(if (k == 3 || tag == "Disc") null else kindColor(k), if (tag.endsWith("DV")) DvColour else if (tag.endsWith("HDR")) HdrColour else null)
+                    if (dots.isNotEmpty() || versions > 1) Row(Modifier.align(Alignment.TopStart).padding(6.dp).background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 5.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        dots.forEach { c -> Box(Modifier.size(8.dp).background(c, CircleShape)) }
+                        if (versions > 1) Text("$versions", color = Color.White.copy(alpha = 0.9f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                // how far in: a thin bar along the bottom
+                progress[item.uri]?.takeIf { it.pos > 0 && it.dur > 0 }?.let { p ->
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x55FFFFFF))) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth((p.pos.toFloat() / p.dur).coerceIn(0.02f, 1f)).background(if (Plex.isPlex(item.uri)) PlexAmber else skin.fill))
+                    }
+                }
+            }
+            // a soft light on the picture where you're looking, and a thin bright edge, while it's lifted
+            if (l.amount > 0.01f) {
+                Box(Modifier.matchParentSize().drawBehind {
+                    drawRect(androidx.compose.ui.graphics.Brush.radialGradient(listOf(Color.White.copy(alpha = 0.16f * l.amount), Color.Transparent),
+                        center = androidx.compose.ui.geometry.Offset((l.x + 1f) / 2f * size.width, (l.y + 1f) / 2f * size.height), radius = size.maxDimension * 0.6f))
+                }.border(1.dp, Color.White.copy(alpha = 0.22f * l.amount), RoundedCornerShape(12.dp)))
+            }
         }
     }
 
+    private fun kindColor(k: Int): Color = when (k) { 1 -> Color(0xFFC3A6FF); 3 -> Color(0xFF9AA7B4); else -> Color(0xFF7BD8F0) }
+    private val DvColour = Color(0xFFF06FD8); private val HdrColour = Color(0xFFFF9E5E)
+
+    /** A small see-through label on a cover; [dot] is the kind's colour. */
+    @Composable
+    private fun Chip(text: String, dot: Color? = null, modifier: Modifier = Modifier) {
+        Row(modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (dot != null) { Box(Modifier.size(6.dp).background(dot, CircleShape)); Spacer(Modifier.width(5.dp)) }
+            Text(text, color = Color.White.copy(alpha = 0.92f), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+    }
+
+    /**
+     * A tile whose picture comes toward you a little while you look at it (or point at it), and leans toward the spot you're
+     * looking at, with a soft light where your gaze is. The title and the line under it stay put.
+     */
     @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun LiftTile(enabled: Boolean = true, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
+        val src = remember { MutableInteractionSource() }
+        val hovered by src.collectIsHoveredAsState()
+        var at by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+        val lift by androidx.compose.animation.core.animateFloatAsState(if (hovered && enabled) 1f else 0f, androidx.compose.animation.core.tween(180), label = "lift")
+        val ax by androidx.compose.animation.core.animateFloatAsState(if (hovered) at.x else 0f, androidx.compose.animation.core.tween(120), label = "liftX")
+        val ay by androidx.compose.animation.core.animateFloatAsState(if (hovered) at.y else 0f, androidx.compose.animation.core.tween(120), label = "liftY")
+        val press = remember { MutableInteractionSource() }
+        val pressed by press.collectIsPressedAsState()
+        val sink by androidx.compose.animation.core.animateFloatAsState(if (pressed) 0.97f else 1f, androidx.compose.animation.core.tween(90), label = "press")
+        Box(Modifier.zIndex(lift)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent()
+                        val c = e.changes.firstOrNull() ?: continue
+                        if (size.width > 0 && size.height > 0) at = androidx.compose.ui.geometry.Offset(
+                            (c.position.x / size.width * 2f - 1f).coerceIn(-1f, 1f), (c.position.y / size.height * 2f - 1f).coerceIn(-1f, 1f))
+                    }
+                }
+            }
+            .graphicsLayer { scaleX = sink; scaleY = sink }
+            .hoverable(src).combinedClickable(interactionSource = press, indication = null, enabled = enabled, onClick = onClick, onLongClick = onLongClick)) {
+            CompositionLocalProvider(LocalLift provides Lift(lift, ax, ay)) { content() }
+        }
+    }
+
+    /** The lift itself, for a tile's picture: closer, a shadow under it, leaning toward the gaze. */
+    private fun Modifier.lifted(l: Lift, shape: androidx.compose.ui.graphics.Shape): Modifier = if (l.amount <= 0.001f) this else this.zIndex(1f).graphicsLayer {
+        val sc = 1f + 0.06f * l.amount; scaleX = sc; scaleY = sc; translationY = -5.dp.toPx() * l.amount
+        rotationY = 7f * l.x * l.amount; rotationX = -6f * l.y * l.amount; cameraDistance = 14f * density
+        shadowElevation = 22.dp.toPx() * l.amount; this.shape = shape; clip = false
+    }
+
+    @Composable
+    private fun FolderTile(name: String, count: Int, mod: Modifier, plex: Boolean = false) {
+        val c = if (plex) PlexAmber else skin.fill
+        Box(mod.aspectRatio(16f / 9f).background(Color(0xFF12161D), RoundedCornerShape(12.dp)).background(c.copy(alpha = 0.10f), RoundedCornerShape(12.dp)).border(1.dp, c.copy(alpha = 0.3f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+            Icon(Ic.folder, null, tint = c, modifier = Modifier.size(44.dp))
+            Text("$count", Modifier.align(Alignment.BottomEnd).padding(8.dp), color = dim, fontSize = 12.sp)
+        }
+    }
+
+    @Composable
+    private fun AmberPill(text: String, selected: Boolean, onClick: () -> Unit) {
+        Box(Modifier.clip(RoundedCornerShape(18.dp)).then(if (selected) Modifier.background(PlexAmber) else Modifier.border(1.dp, PlexAmber, RoundedCornerShape(18.dp))).clickable(onClick = onClick)) {
+            Text(text, Modifier.padding(horizontal = 14.dp, vertical = 8.dp), fontSize = 14.sp, color = if (selected) Color.Black else PlexAmber, maxLines = 1)
+        }
+    }
+
+    /** Plex on the Network page: link an account with a code, pick the server, and pick which libraries come in. */
+    @Composable
+    private fun PlexSection() {
+        val tick = plexTick
+        Column(Modifier.fillMaxWidth().padding(bottom = 18.dp).border(1.dp, PlexAmber.copy(alpha = 0.45f), RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Plex", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = PlexAmber)
+                if (plexBusy) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = PlexAmber); Spacer(Modifier.width(8.dp)) }
+                if (Plex.linked) {
+                    Text(Plex.account.ifBlank { "Linked" }, color = dim, fontSize = 13.sp)
+                    TextButton(onClick = { Plex.signOut(); plexPin = null; plexSection = ""; plexTick++; if (settings.place == 3) applySettings(settings.copy(place = 0)) }) { Text("Sign out", color = PlexAmber) }
+                }
+            }
+            plexErr?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp) }
+            if (!Plex.linked) {
+                val pin = plexPin
+                if (pin == null) {
+                    Text("Bring in films from a Plex server. They play the original file, never Plex's converted stream, so 3D stays 3D.", color = dim, fontSize = 13.sp)
+                    Row { AmberPill("Link a Plex account", true) { linkPlex() } }
+                } else {
+                    Text("On your phone or computer, go to plex.tv/link and type this code:", fontSize = 14.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pin.code.forEach { c -> Box(Modifier.size(50.dp, 60.dp).border(1.5.dp, PlexAmber, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) { Text(c.toString(), fontSize = 30.sp, fontWeight = FontWeight.Bold) } }
+                    }
+                    Text("Waiting for you… The code lasts ${pin.expiresIn / 60} minutes.", color = dim, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { AmberPill("Open plex.tv/link here", true) { openWeb("https://plex.tv/link") }; Pill("Cancel") { plexPin = null } }
+                }
+                return@Column
+            }
+            if (Plex.servers.size > 1) {
+                Text("Server", color = dim, fontSize = 13.sp)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Plex.servers.forEach { sv -> AmberPill(sv.name + if (sv.owned) "" else " (shared)", sv.id == Plex.serverId) { Plex.useServer(sv); plexSection = ""; plexTick++; plexRefresh(false) } }
+                }
+            } else if (Plex.server == null && !plexBusy) Text("No Plex servers on this account yet.", color = dim, fontSize = 13.sp)
+            Plex.server?.let { sv ->
+                Text(sv.name + (if (Plex.atHome) " · on this network" else ""), fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp))
+                if (Plex.sections.isEmpty() && !plexBusy) Text("No film libraries found on it.", color = dim, fontSize = 13.sp)
+                Plex.sections.forEach { sec ->
+                    val on = sec.key in Plex.picked
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Ic.folder, null, tint = PlexAmber, modifier = Modifier.size(24.dp)); Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(sec.title)
+                            val n3 = Plex.titles.count { t -> t.section == sec.key && kindFor(Item(Plex.uriOf(t), t.name, null)) != 3 }
+                            Text("${sec.count} " + (if (sec.type == "show") "shows" else "films") + (if (on) " · in your library" + (if (sec.key in Plex.asFolder) " as a folder" else "") + (if (sec.type == "show") "" else " · $n3 in 3D or VR so far") else ""), color = dim, fontSize = 12.sp)
+                        }
+                        fun add(folder: Boolean) { Plex.asFolder = if (folder) Plex.asFolder + sec.key else Plex.asFolder - sec.key; Plex.picked = Plex.picked + sec.key; plexTick++; plexRefresh(false) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (on) {
+                                AmberPill("As a folder", sec.key in Plex.asFolder) { Plex.asFolder = if (sec.key in Plex.asFolder) Plex.asFolder - sec.key else Plex.asFolder + sec.key; plexTick++ }
+                                AmberPill("Take it out", false) { Plex.picked = Plex.picked - sec.key; plexTick++; plexRefresh(false) }
+                            } else {
+                                AmberPill("Add as a folder", true) { add(true) }
+                                AmberPill(if (sec.type == "show") "Add the shows" else "Add the films", false) { add(false) }
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmberPill("3D & VR only", Plex.only3D) { Plex.only3D = !Plex.only3D; plexTick++ }
+                    Pill(if (plexBusy) "Syncing…" else "Sync now") { plexRefresh(true) }
+                    Text(if (plexLeft > 0) "Looking for 3D films… $plexLeft to go" else "Synced " + ago(Plex.syncedAt), color = dim, fontSize = 12.sp)
+                }
+                Text("Plex doesn't list .iso files or disc folders, so discs stay on your shares. Films only for now, not TV shows. Away from home, Plex may want a Plex Pass or Remote Watch Pass; Plex Relay is never used.", color = dim, fontSize = 12.sp)
+            }
+        }
+    }
+
+    /** Everything about Plex in one place: the account and libraries (as on the Network page), then how it all behaves. */
+    @Composable
+    private fun PlexSettingsPage() {
+        val tick = plexTick
+        Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconBtn(Ic.back, "Back to Settings", below = true) { page = "settings" }
+                Spacer(Modifier.width(14.dp)); Text("Settings  ›  ", fontSize = 24.sp, color = dim); Text("Plex", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = PlexAmber)
+            }
+            Spacer(Modifier.height(14.dp))
+            PlexSection()
+            if (!Plex.linked) return@Column
+            @Composable fun Head(t: String) = Text(t, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp, bottom = 2.dp))
+            @Composable fun Choices(opts: List<String>, sel: Int, pick: (Int) -> Unit) =
+                Row(Modifier.padding(vertical = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) { opts.forEachIndexed { i, n -> AmberPill(n, sel == i) { pick(i) } } }
+
+            Head("Reaching the server")
+            Choices(listOf("Home first, then away", "Home network only", "This address"), Plex.connectMode) { Plex.connectMode = it; plexTick++ }
+            if (Plex.connectMode == 2) {
+                var typed by remember { mutableStateOf(Plex.address) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(typed, { typed = it }, Modifier.weight(1f), singleLine = true, label = { Text("Server address") }, placeholder = { Text("100.101.102.103:32400") })
+                    Spacer(Modifier.width(8.dp)); AmberPill("Use it", true) { Plex.address = typed; plexTick++; plexRefresh(false) }
+                }
+                Text("A Tailscale address works here: put Tailscale on the server and the headset. Leave off http:// and the port and they're added. For an address out on the internet, type https:// in front so your Plex sign-in isn't sent in the clear.", color = dim, fontSize = 12.sp)
+            }
+            Text((Plex.using?.let { "Using " + it.substringAfter("://").substringBefore('/') + (if (Plex.atHome) " (home network)" else "") } ?: "Not connected yet.") +
+                " Plex Relay is never used: it's too slow for 3D. Away from home, Plex may want a Plex Pass or Remote Watch Pass on the account.", color = dim, fontSize = 12.sp)
+
+            Head("In the library")
+            Toggle("Plex tab", "All · This headset · Network · Plex. Off: Plex films still show under All.", Plex.showTab) { Plex.showTab = it; plexTick++ }
+            Toggle("Only bring in 3D and VR", "Flat films stay in Plex. Search still finds them.", Plex.only3D) { Plex.only3D = it; plexTick++ }
+            Text("Covers", fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+            Choices(listOf("Backdrop (wide)", "Poster"), Plex.coverKind) { k ->
+                if (k != Plex.coverKind) {
+                    Plex.coverKind = k
+                    // fetch them again in the new kind, as their tiles show
+                    Plex.titles.forEach { t -> val u = Plex.uriOf(t); store.coverFile(u).delete(); coverCache.remove(u) }
+                    coverWanted.clear(); coverTick++; plexTick++
+                }
+            }
+            val unknown = Plex.titles.count { it.clueKind == 3 && probeKey(it) !in plexProbe }
+            val found = Plex.titles.count { plexProbe[probeKey(it)]?.startsWith("3D") == true }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                Text("3D check: " + (if (plexLeft > 0) "looking, $plexLeft to go" else "${Plex.titles.size - unknown} of ${Plex.titles.size} films known") + (if (found > 0) " · $found found 3D by reading the file" else ""),
+                    Modifier.weight(1f), color = dim, fontSize = 13.sp)
+                AmberPill("Check again", false) { plexProbe = emptyMap(); store.putMap("plexProbe2", plexProbe); probeJob?.cancel(); probePlex() }
+            }
+
+            Head("Watching")
+            Toggle("Sync with Plex", "Resume points and watched marks go to the server while you watch and come back from it, so you can switch between the headset and the TV.", Plex.sync) { Plex.sync = it; plexTick++ }
+            if (Plex.sync) Toggle("Show it on the server's Now playing", "Off: Plex still hears where you stopped, but not that you're watching.", Plex.nowPlaying) { Plex.nowPlaying = it; plexTick++ }
+            TvOptions()
+            Text("Intros", fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+            Choices(listOf("Skip intro button", "Skip them by themselves", "Play them"), when (settings.skipIntro) { 2 -> 1; 0 -> 2; else -> 0 }) { applySettings(settings.copy(skipIntro = when (it) { 1 -> 2; 2 -> 0; else -> 1 })) }
+            Text("Where Plex has marked a show's intro.", color = dim, fontSize = 12.sp)
+
+            Head("Quality")
+            Text("At home: the original file, always. Nothing is converted, so 3D stays 3D and the sound stays as it is.", color = dim, fontSize = 13.sp)
+            Text("Away from home", fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+            Choices(Plex.qualities.map { it.first }, Plex.awayQuality) { Plex.awayQuality = it; plexTick++ }
+            Text("Anything but Original asks Plex to convert it, which plays in 2D (MVC and MV-HEVC lose their second eye, Dolby Vision its colour layer) but needs far less bandwidth.", color = dim, fontSize = 12.sp)
+            Toggle("Let Plex convert a file that won't play", "If the original can't play here, ask Plex for a converted version instead of stopping (it plays in 2D).", Plex.convertOnFail) { Plex.convertOnFail = it; plexTick++ }
+
+            Head("Subtitles")
+            Toggle("Plex's subtitle files", "Subtitle files the server keeps with a film or episode show up in the player's subtitle list.", Plex.useSubs) { Plex.useSubs = it; plexTick++ }
+            Text("A film in more than one place", fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+            Row(Modifier.padding(vertical = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("Ask me", "Newest resume point", "This headset first", "Plex first").forEachIndexed { i, n -> Pill(n, settings.versionRule == i) { applySettings(settings.copy(versionRule = i)) } }
+            }
+            Text("Plex films always play the original file. Nothing is converted by the server, so 3D stays 3D and the sound stays as it is.", color = dim, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+        }
+    }
+
+    /** All / This headset / Network / Plex: where the titles shown come from. Real tabs: words on a line, the one you're on lit. */
+    @Composable
+    private fun PlaceTabs() {
+        val tick = plexTick
+        Row(verticalAlignment = Alignment.Bottom) {
+            listOf("All", "This headset", "Network", "Plex").forEachIndexed { i, n ->
+                if (i == 3 && (!Plex.linked || !Plex.showTab)) return@forEachIndexed
+                val on = place == i; val c = if (i == 3) PlexAmber else skin.fill
+                Column(Modifier.width(IntrinsicSize.Max).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp)).clickable { applySettings(settings.copy(place = i)); endSelect() }
+                    .padding(horizontal = 14.dp)) {
+                    Text(n, Modifier.padding(top = 10.dp, bottom = 9.dp), fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (on) (if (i == 3) PlexAmber else LocalContentColor.current) else dim)
+                    Box(Modifier.fillMaxWidth().height(2.dp).background(if (on) c else Color.Transparent, RoundedCornerShape(1.dp)))
+                }
+            }
+        }
+    }
+
+    /**
+     * A row that slides sideways when its contents are wider than the room it has, fading out at an edge that has more
+     * beyond it, so it's clear there's something to scroll to.
+     */
+    @Composable
+    private fun SideStrip(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+        val sc = rememberScrollState()
+        val bg = if (skin === Skins[0]) Ink else skin.panel
+        Box(modifier) {
+            Row(Modifier.horizontalScroll(sc), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp), content = content)
+            if (sc.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).width(28.dp).height(34.dp).background(androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(bg, bg.copy(alpha = 0f)))))
+            if (sc.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).width(28.dp).height(34.dp).background(androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(bg.copy(alpha = 0f), bg))))
+        }
+    }
+
+    /** A quieter choice under the tabs (a Plex library): just the word, lit in Plex's colour when it's the one shown. */
+    @Composable
+    private fun SubTab(text: String, on: Boolean, colour: Color = PlexAmber, onClick: () -> Unit) {
+        Text(text, Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 6.dp), fontSize = 14.sp,
+            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, color = if (on) colour else LocalContentColor.current.copy(alpha = 0.72f), maxLines = 1)
+    }
+
+    /** A small on/off with a dot instead of a switch, for a row that should stay light. */
+    @Composable
+    private fun DotToggle(text: String, on: Boolean, colour: Color = PlexAmber, onClick: () -> Unit) {
+        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(12.dp).then(if (on) Modifier.background(colour, CircleShape) else Modifier.border(1.5.dp, dim, CircleShape)))
+            Spacer(Modifier.width(7.dp)); Text(text, fontSize = 13.sp, color = if (on) LocalContentColor.current else dim)
+        }
+    }
+
+    private fun details(it: Item) { if (it.name.endsWith(".iso", true)) openUri(Uri.parse(it.uri), it.recent, false) else fileCard = it }
+
+    // ---- TV shows: episodes are titles like any other; the library shows each show once, and its page lists the episodes
+
+    /** A TV episode: its show (a key to group by, and the name to show), season and number, and its own title. */
+    private data class Ep(val showKey: String, val show: String, val season: Int, val ep: Int, val title: String)
+    private val epMemo = HashMap<String, Ep?>()
+    private val sxe = Regex("^(.*?)[\\s._\\-\\[(]*[Ss](\\d{1,2})[\\s._\\-]*[Ee](\\d{1,3})(.*)$")
+    private val nxn = Regex("^(.*?)[\\s._\\-]+(\\d{1,2})x(\\d{2,3})(?![0-9])(.*)$")
+    private val epJunk = Regex("(?i)(^|[\\s._\\-\\[(])(480p|576p|720p|1080p|2160p|4k|x264|x265|h264|h265|hevc|web|webrip|web-dl|hdtv|bluray|brrip|dvdrip|hdrip|aac|ac3|dts|proper|repack|10bit)([\\s._\\-\\])]|$).*$")
+    private val dotsRe = Regex("[._]+"); private val spacesRe = Regex("\\s+"); private val showYear = Regex("\\s*\\(?(19|20)\\d{2}\\)?$")
+
+    /** The episode a title is, from Plex, or from a file name like Show.Name.S01E02 or Show Name - 1x02; null for a film. */
+    private fun epOf(it: Item): Ep? = epMemo.getOrPut(it.uri) {
+        val t = if (Plex.isPlex(it.uri)) Plex.titleOf(it.uri) else null
+        when {
+            t != null -> if (t.isEpisode) Ep("plex:" + t.showKey, t.show, t.season, t.ep, t.title) else null
+            Plex.isPlex(it.uri) || it.name.endsWith(".iso", true) -> null
+            else -> {
+                val base = it.name.substringBeforeLast('.')
+                val m = sxe.find(base) ?: nxn.find(base)
+                if (m == null) null else {
+                    fun clean(x: String) = x.replace(dotsRe, " ").replace(spacesRe, " ").trim(' ', '-')
+                    var show = clean(m.groupValues[1]).replace(showYear, "").trim()
+                    if (show.isEmpty()) show = it.dir.substringAfterLast('/').ifBlank { "Unknown show" }
+                    Ep("loc:" + show.lowercase(), show, m.groupValues[2].toInt(), m.groupValues[3].toInt(), clean(epJunk.replace(m.groupValues[4], "")))
+                }
+            }
+        }
+    }
+    private fun isEp(it: Item) = epOf(it) != null
+    private fun isShow(uri: String) = uri.startsWith("show://")
+    private fun epOrder(l: List<Item>) = l.groupBy { (epOf(it)?.season ?: 0) to (epOf(it)?.ep ?: 0) }
+        .map { (_, copies) -> copies.maxByOrNull { progress[it.uri]?.at ?: 0L } ?: copies[0] }
+        .sortedWith(compareBy({ epOf(it)?.season ?: 0 }, { epOf(it)?.ep ?: 0 }))
+
+    /** One library tile standing for a whole show. */
+    private fun showItem(key: String, eps: List<Item>): Item = Item("show://$key", epOf(eps[0])!!.show, null, "", epOf(eps[0])!!.show)
+    /** The picture for a show's tile: Plex's own picture of the show, or a frame from its first episode. */
+    private fun showCover(key: String, eps: List<Item>): String = if (key.startsWith("plex:")) "show://$key" else epOrder(eps).first().let { it.recent?.uri ?: it.uri }
+
+    /** The episode to play next: the one you're partway through, else the one after the last you finished, else the first. */
+    private fun nextEpisode(sorted: List<Item>): Item? {
+        val latest = sorted.filter { (progress[it.uri]?.at ?: 0L) > 0 }.maxByOrNull { progress[it.uri]!!.at } ?: return sorted.firstOrNull { progress[it.uri]?.watched != true } ?: sorted.firstOrNull()
+        val p = progress[latest.uri]!!
+        if (p.pos > 0) return latest
+        val i = sorted.indexOf(latest)
+        return sorted.drop(i + 1).firstOrNull { progress[it.uri]?.watched != true }
+    }
+    private fun epWatched(v: Item): Boolean = progress[v.uri]?.watched ?: (v.recent != null && v.recent.positionMs == 0L)
+    private fun epLength(v: Item): Long = progress[v.uri]?.dur?.takeIf { it > 0 } ?: Plex.titleOf(v.uri)?.durationMs ?: 0L
+    private fun showLine(eps: List<Item>): String {
+        val seasons = eps.map { epOf(it)!!.season }.distinct().size
+        val n = nextEpisode(epOrder(eps))?.let { e -> epOf(e)!!.let { " · next S${it.season} · E${it.ep}" } } ?: ""
+        val count = epOrder(eps).size   // an episode in two places counts once
+        return (if (seasons > 1) "$seasons seasons · " else "") + "$count episode" + (if (count == 1) "" else "s") + n
+    }
+
+    /** A show's page: its seasons as quiet tabs, its episodes as a list, and a button for the one to watch next. */
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun ShowPage(key: String, eps: List<Item>) {
+        val sorted = epOrder(eps)
+        val name = epOf(sorted[0])!!.show
+        val seasons = sorted.map { epOf(it)!!.season }.distinct()
+        val next = nextEpisode(sorted)
+        var picked by remember(key) { mutableStateOf(next?.let { epOf(it)!!.season } ?: seasons.first()) }
+        val season = if (picked in seasons) picked else seasons.first()
+        val accent = if (key.startsWith("plex:")) PlexAmber else skin.fill
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(28.dp)) {
+            item(key = "head") {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBtn(Ic.back, "Back to the library", below = true) { showOpen = null }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(name + (if (seasons.size > 1) "  ›  " + (if (season == 0) "Specials" else "Season $season") else ""), fontSize = 24.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(showLine(eps).substringBefore(" · next") + " · " + placeName(sorted[0].uri).substringBefore(" · "), color = dim, fontSize = 14.sp)
+                        }
+                        next?.let { n ->
+                            val e = epOf(n)!!; val p = progress[n.uri]
+                            Button(onClick = { playItem(n) }, enabled = !busy) { Text((if ((p?.pos ?: 0L) > 0) "Resume" else "Play") + " S${e.season} · E${e.ep}") }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    if (seasons.size > 1) SideStrip(Modifier.fillMaxWidth()) {
+                        seasons.forEach { s -> SubTab(if (s == 0) "Specials" else "Season $s", s == season, accent) { picked = s } }
+                    }
+                    Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp).height(1.dp).background(LocalContentColor.current.copy(alpha = 0.12f)))
+                }
+            }
+            items(sorted.filter { epOf(it)!!.season == season }, key = { "e:" + it.uri }) { v ->
+                val e = epOf(v)!!; val p = progress[v.uri]
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(if (v == next) accent.copy(alpha = 0.08f) else Color.Transparent)
+                    .combinedClickable(enabled = !busy, onClick = { playItem(v) }, onLongClick = { holdMenu = v }).padding(vertical = 8.dp, horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${e.ep}", Modifier.width(36.dp), color = dim, fontSize = 16.sp)
+                    Cover(v.recent?.uri ?: v.uri, v.name, Modifier.width(128.dp).height(72.dp), v)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(e.title.ifBlank { "Episode ${e.ep}" }, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(listOfNotNull(epLength(v).takeIf { it > 0 }?.let { fmtLeft(it) }, p?.takeIf { it.pos > 0 }?.let { "stopped at " + fmtTime(it.pos) }, if (v == next && (p?.pos ?: 0L) == 0L) "next" else null).joinToString(" · "),
+                            color = dim, fontSize = 13.sp)
+                    }
+                    if (epWatched(v)) Text("✓", color = accent, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 10.dp))
+                    IconBtn(Ic.info, "Details", 40.dp) { details(v) }
+                }
+            }
+        }
+    }
+
+    // ---- after an episode: the next one counts down and plays; Plex's intro and credits markers
+
+    private var curMarkers = listOf<Plex.Marker>()
+    private var introDone = false
+    private var skipIntroAt by mutableStateOf<Long?>(null)          // an intro is on: where it ends (the Skip intro button)
+    private var upNext by mutableStateOf<Item?>(null)                // the episode counting down to play next
+    private var upNextLeft by mutableStateOf(0)
+    private var upNextJob: Job? = null
+    private var upNextDeclined = false
+    private var converting by mutableStateOf(false)                  // playing a stream Plex converts, not the original file
+    private var convOffset = 0L                                       // where that stream started in the film (it counts from 0)
+    private var convKbps = 0
+
+    /** The title playing now, as a library entry. */
+    private fun currentItem(): Item? { val u = discUri?.toString() ?: return null; return Item(u, fileName, recents.firstOrNull { it.uri == u }, "", fileName) }
+
+    /** The episode after the one playing, in season and episode order. */
+    private fun nextAfterCurrent(): Item? {
+        val cur = currentItem() ?: return null
+        val e = epOf(cur) ?: return null
+        val eps = epOrder(items().filter { epOf(it)?.showKey == e.showKey })
+        val i = eps.indexOfFirst { epOf(it)?.season == e.season && epOf(it)?.ep == e.ep }
+        return if (i >= 0) eps.getOrNull(i + 1) else null
+    }
+
+    private fun resetNextUp() { curMarkers = emptyList(); introDone = false; skipIntroAt = null; upNext = null; upNextJob?.cancel(); upNextDeclined = false }
+
+    /** Called a couple of times a second while a file plays: the intro button, and the countdown once the credits start. */
+    private fun watchMarkers(pos: Long) {
+        val intro = curMarkers.firstOrNull { it.type == "intro" && pos >= it.startMs && pos < it.endMs - 1500 }
+        if (intro != null && !introDone) {
+            when (settings.skipIntro) {
+                2 -> { introDone = true; seekTo(intro.endMs); note("Skipped the intro") }
+                1 -> if (skipIntroAt != intro.endMs) { skipIntroAt = intro.endMs; nextUpRoom() }
+            }
+        } else if (skipIntroAt != null) { skipIntroAt = null; nextUpRoom() }
+        val dur = playingTitle?.durationMs ?: 0L
+        val credits = curMarkers.lastOrNull { it.type == "credits" }
+        if (settings.autoNext && settings.nextAtCredits && credits != null && dur > 0 && credits.startMs > dur * 0.7 && pos >= credits.startMs && upNext == null && !upNextDeclined) { if (!startUpNext()) upNextDeclined = true }   // no next episode: don't look again
+    }
+
+    /** The next episode counts down on the controls; it plays when the count reaches 0, or at once with Play now. */
+    private fun startUpNext(): Boolean {
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return false
+        val n = nextAfterCurrent() ?: return false
+        upNext = n; upNextLeft = settings.nextCountdown; skipIntroAt = null
+        nextUpRoom()
+        upNextJob?.cancel()
+        upNextJob = lifecycleScope.launch {
+            while (upNextLeft > 0) { delay(1000); if (upNext !== n) return@launch; upNextLeft-- }
+            if (upNext === n) playUpNext()
+        }
+        return true
+    }
+
+    private fun playUpNext() {
+        val n = upNext ?: return
+        upNext = null; upNextJob?.cancel()
+        stopPlayback(finished = true)      // the credits can be several minutes long; it still counts as watched (and Plex hears so last)
+        playItem(n)
+    }
+
+    private fun cancelUpNext() {
+        upNext = null; upNextJob?.cancel(); upNextDeclined = true
+        if (exo?.playbackState == Player.STATE_ENDED) stopPlayback() else nextUpRoom()
+    }
+
+    /** A converted stream can't jump on its own: Plex starts converting again from the new spot. */
+    private var reconvertJob: Job? = null
+    private fun reconvert(ms: Long) {
+        val u = discUri?.toString() ?: return
+        val p = exo ?: return
+        reconvertJob?.cancel()
+        reconvertJob = lifecycleScope.launch {
+            val src = withContext(Dispatchers.IO) { Plex.convertUrl(u, ms, convKbps) } ?: run { note("Plex didn't answer"); return@launch }
+            if (exo !== p) return@launch
+            convOffset = ms; positionMs = ms
+            p.setMediaItem(MediaItem.fromUri(src)); p.prepare(); p.play()
+        }
+    }
+
+    /** The row above the bar while the next episode counts down, or while an intro can be skipped. */
+    @Composable
+    private fun NextUpRow() {
+        val k = playerSkin
+        Row(Modifier.background(Color(0xE6000000), RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            val n = upNext
+            if (n != null) {
+                val e = epOf(n)
+                Text("Next: " + (e?.let { "S${it.season} · E${it.ep}" + (if (it.title.isNotBlank()) " · " + it.title else "") } ?: n.title) + " in $upNextLeft s",
+                    color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 360.dp))
+                HoverPill("Play now", true) { playUpNext() }
+                HoverPill("Cancel", false) { cancelUpNext() }
+            } else skipIntroAt?.let { end ->
+                Text("Intro", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
+                HoverPill("Skip intro", true) { introDone = true; skipIntroAt = null; nextUpRoom(); seekTo(end) }
+            }
+        }
+    }
+
+    /** A button that comes toward you a little and lights its edge while you look at it. */
+    @Composable
+    private fun HoverPill(text: String, primary: Boolean, onClick: () -> Unit) {
+        val k = playerSkin
+        val src = remember { MutableInteractionSource() }
+        val hov by src.collectIsHoveredAsState()
+        val a by androidx.compose.animation.core.animateFloatAsState(if (hov) 1f else 0f, androidx.compose.animation.core.tween(120), label = "hoverPill")
+        Box(Modifier.graphicsLayer { val sc = 1f + 0.07f * a; scaleX = sc; scaleY = sc }
+            .clip(RoundedCornerShape(20.dp)).background(if (primary) k.fill else Color.White.copy(alpha = 0.10f + 0.14f * a))
+            .border(1.5.dp, Color.White.copy(alpha = 0.6f * a), RoundedCornerShape(20.dp))
+            .hoverable(src).clickable(interactionSource = src, indication = null, onClick = onClick).padding(horizontal = 16.dp, vertical = 9.dp)) {
+            Text(text, color = if (primary) Color.Black else Color.White, fontSize = 14.sp, fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+        }
+    }
+
+    /** Pinch and hold on a Continue watching film: take it off the row, mark it watched, or look at its details. */
+    @Composable
+    private fun HoldMenu(it: Item) {
+        AlertDialog(onDismissRequest = { holdMenu = null },
+            title = { Text(it.title) },
+            text = {
+                Column {
+                    @Composable fun Choice(t: String, act: () -> Unit) = Text(t, Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { holdMenu = null; act() }.padding(horizontal = 10.dp, vertical = 12.dp), fontSize = 15.sp)
+                    epOf(it)?.let { e -> Choice("Go to the show") { libPath = ""; search = ""; searchOpen = false; showOpen = e.showKey } }
+                    Choice("Remove from Continue watching") { markWatched(listOf(it), false) }
+                    Choice("Mark as watched") { markWatched(listOf(it), true) }
+                    Choice("Play from the start") { playItem(it, true) }
+                    Choice("Details") { details(it) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { holdMenu = null }) { Text("Close") } })
+    }
+
+    /** Says what titles really are when their names got it wrong; video files get a 3D format (also used when they play). */
+    @Composable
+    private fun LabelCard(items: List<Item>) {
+        val discs = items.all { it.name.endsWith(".iso", true) }
+        val opts = if (discs) listOf(0 to "Work it out from the disc", 2 to "3D disc", 1 to "2D disc")
+            else listOf(0 to "Work it out from the name", 1 to "2D", 2 to "3D side by side", 3 to "3D half side by side", 4 to "3D over-under", 5 to "3D half over-under",
+                6 to "3D MV-HEVC", 9 to "3D anaglyph", 7 to "VR180 side by side", 8 to "VR180 over-under")
+        val cur = if (items.size == 1) (if (discs) disc3d[items[0].uri]?.let { if (!it.endsWith("!")) 0 else if (it.startsWith("3D")) 2 else 1 } ?: 0 else pickedLayout(items[0].uri)) else -1
+        AlertDialog(onDismissRequest = { labelFor = null },
+            title = { Text(if (items.size == 1) items[0].title else "${items.size} titles") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(if (discs) "What is it?" else "What is it? This is also the 3D format it plays in." + (if (items.any { it.name.endsWith(".iso", true) }) " Discs in the selection are left as they are." else ""), color = dim, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    opts.forEach { (code, n) ->
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (code == cur) skin.fill.copy(alpha = 0.16f) else Color.Transparent)
+                            .clickable { labelAs(if (discs) items else items.filter { !it.name.endsWith(".iso", true) }, code) }.padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(n, Modifier.weight(1f), fontSize = 15.sp)
+                            if (code == cur) Text("✓", color = skin.fill)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { labelFor = null }) { Text("Close") } })
+    }
+
+    /** Which copy of a film to play, when it's in more than one place. */
+    @Composable
+    private fun VersionsCard(g: List<Item>) {
+        val newest = g.maxByOrNull { progress[it.uri]?.at ?: 0L }?.takeIf { (progress[it.uri]?.at ?: 0L) > 0 }
+        var always by remember { mutableStateOf(false) }
+        fun go(v: Item, fromStart: Boolean) { if (always) applySettings(settings.copy(versionRule = 1)); versionsFor = null; playItem(v, fromStart) }
+        AlertDialog(onDismissRequest = { versionsFor = null },
+            title = { Text(g.first().title) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("In ${g.size} places. Which one?", color = dim, fontSize = 14.sp)
+                    g.forEach { v ->
+                        val p = progress[v.uri]; val t = if (Plex.isPlex(v.uri)) Plex.titleOf(v.uri) else null
+                        val col = if (placeOf(v.uri) == 3) PlexAmber else skin.fill
+                        Column(Modifier.fillMaxWidth().border(if (v == newest) 2.dp else 1.dp, if (v == newest) col else Line, RoundedCornerShape(14.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(placeName(v.uri), Modifier.weight(1f), color = col, fontSize = 14.sp)
+                                Chip(tagOf(v), kindColor(kindFor(v)))
+                            }
+                            Text(t?.file?.substringAfterLast('/') ?: v.name, color = dim, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (t != null) Text(listOf(t.resolution.takeIf { it.isNotBlank() }?.let { if (it.all(Char::isDigit)) "${it}p" else it.uppercase() }, t.video.uppercase().ifBlank { null },
+                                t.audio.uppercase().ifBlank { null }, t.size.takeIf { it > 0 }?.let { "%.1f GB".format(it / 1e9) }).filterNotNull().joinToString(" · "), fontSize = 13.sp)
+                            Text((p?.takeIf { it.pos > 0 }?.let { "Stopped at " + fmtTime(it.pos) } ?: if (p?.watched == true) "Watched" else "Not started") + (if (v == newest) " · the newest" else ""), fontSize = 13.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                                val resumable = (p?.pos ?: 0L) > 0 && settings.alwaysResume
+                                Pill(if (resumable) "Resume at " + fmtTime(p!!.pos) else "Play", true) { go(v, false) }
+                                if (resumable) Pill("Start over") { go(v, true) }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { always = !always }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = always, onCheckedChange = null); Spacer(Modifier.width(8.dp))
+                        Text("Next time, play the one with the newest resume point without asking. Settings › Plex can change this.", fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { versionsFor = null }) { Text("Close") } })
+    }
+
+    @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
     @Composable
     private fun Library() {
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) openUri(uri, null, true) }
@@ -1447,143 +2518,309 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         if (q.isEmpty()) userPaths().filter { (here.isEmpty() && it.isNotEmpty()) || it.startsWith("$here/") }.map { (if (here.isEmpty()) it else it.removePrefix("$here/")).substringBefore('/') }
             .forEach { if (it !in subs) subs[it] = emptyList() }
         val all = if (q.isNotEmpty()) every.filter { matches(it, q) } else every.filter { it.dir == here }
-        fun play(it: Item) = openUri(Uri.parse(it.uri), it.recent, true)
-        fun details(it: Item) { if (it.name.endsWith(".iso", true)) openUri(Uri.parse(it.uri), it.recent, false) else fileCard = it }
-        fun status(it: Item) = it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New"
-        Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState())) {
-            Header {
-                if (libPath.isNotEmpty()) IconBtn(Ic.back, "Up a folder", below = true) { libPath = libPath.substringBeforeLast('/', ""); endSelect() }
-                else if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
-                IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
-                IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
-                IconBtn(Ic.network, "Network", below = true) { page = "network" }
-                IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
-                Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
+        // a show's page, when one is open
+        showOpen?.let { k ->
+            val eps = every.filter { epOf(it)?.showKey == k }
+            if (eps.isNotEmpty()) { ShowPage(k, eps); return } else LaunchedEffect(k) { showOpen = null }
+        }
+        // the same film in more than one place shows once; picking it asks which (or follows the rule in Settings)
+        val films = all.filter { !isEp(it) }
+        val groups = versionGroups(films)
+        val versionsOf = groups.filter { it.size > 1 }.associate { it.first().uri to it }
+        // a show is one tile, standing where its first episode sorts
+        val showEps = all.filter { isEp(it) }.groupBy { epOf(it)!!.showKey }
+        val filmFirst = groups.map { it.first().uri }.toHashSet()
+        val merged = ArrayList<Item>(); val seenShow = HashSet<String>()
+        for (it in all) { val e = epOf(it); if (e != null) { if (seenShow.add(e.showKey)) merged.add(showItem(e.showKey, showEps[e.showKey]!!)) } else if (it.uri in filmFirst) merged.add(it) }
+        val hasShows = every.any { isEp(it) }; val hasFilms = every.any { !isEp(it) }
+        val kindPick = if (hasShows && hasFilms) settings.filmsShows else 0
+        val shown = merged.filter { m -> when (kindPick) { 1 -> !isShow(m.uri); 2 -> isShow(m.uri); else -> true } }
+        fun epsOf(it: Item) = showEps[it.uri.removePrefix("show://")] ?: emptyList()
+        fun play(it: Item) { if (isShow(it.uri)) showOpen = it.uri.removePrefix("show://") else versionsOf[it.uri]?.let { g -> playGroup(g) } ?: playItem(it) }
+        fun status(it: Item): String {
+            if (isShow(it.uri)) return showLine(epsOf(it))
+            val p = progress[it.uri]
+            val s = when { p != null && p.pos > 0 -> "Stopped at " + fmtTime(p.pos); p?.watched == true -> "Watched"; p != null -> "New"
+                else -> it.recent?.takeIf { r -> r.positionMs > 0 }?.let { r -> "Stopped at " + fmtTime(r.positionMs) } ?: if (it.recent != null) "Watched" else "New" }
+            return versionsOf[it.uri]?.let { g -> "$s · ${g.size} versions" } ?: if (place == 0 && !Plex.isPlex(it.uri) && !settings.gallery) "$s · ${tagOf(it)}" else s
+        }
+        fun uris(it: Item) = if (isShow(it.uri)) epsOf(it).map { v -> v.uri } else versionsOf[it.uri]?.map { v -> v.uri } ?: listOf(it.uri)
+        fun picked(it: Item) = uris(it).let { u -> u.isNotEmpty() && u.all { x -> x in selected } }
+        fun coverOf(it: Item) = if (isShow(it.uri)) showCover(it.uri.removePrefix("show://"), epsOf(it)) else it.recent?.uri ?: it.uri
+        fun tap(it: Item) { if (selecting) selected = if (picked(it)) selected - uris(it).toSet() else selected + uris(it) else play(it) }
+        fun hold(it: Item) { selecting = true; selected = selected + uris(it) }
+        val open = { name: String -> libPath = if (here.isEmpty()) name else "$here/$name"; endSelect() }
+        fun pathOf(name: String) = if (here.isEmpty()) name else "$here/$name"
+        fun tapFolder(name: String) { if (selecting) { val f = pathOf(name); selFolders = if (f in selFolders) selFolders - f else selFolders + f } else open(name) }
+        fun holdFolder(name: String) { selecting = true; selFolders = selFolders + pathOf(name) }
+        // Continue watching: what was started and not finished, newest first, from the places this tab shows
+        val cont = if (libPath.isEmpty() && q.isEmpty() && !selecting && !privateView) {
+            val f = versionGroups(every.filter { !isEp(it) && (progress[it.uri]?.pos?.let { p -> p > 0 } ?: ((it.recent?.positionMs ?: 0) > 0)) })
+                .map { g -> g.maxByOrNull { progress[it.uri]?.at ?: 0L }!! }.map { it to (progress[it.uri]?.at ?: 0L) }
+            val s = every.filter { isEp(it) }.groupBy { epOf(it)!!.showKey }.values.mapNotNull { eps ->
+                val sorted = epOrder(eps)
+                val latest = sorted.maxByOrNull { progress[it.uri]?.at ?: 0L } ?: return@mapNotNull null
+                val at = progress[latest.uri]?.at ?: 0L
+                val n = nextEpisode(sorted)
+                if (at <= 0L || n == null) null else if ((progress[n.uri]?.pos ?: 0L) > 0 || progress[latest.uri]?.watched == true) n to at else null
             }
-            update?.takeIf { !updateHidden }?.let { r ->
-                Spacer(Modifier.height(12.dp))
-                Row(Modifier.fillMaxWidth().background(skin.fill.copy(alpha = 0.14f), RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text("ISO Player ${r.version} is out", fontSize = 15.sp)
-                        Text(updateState.ifEmpty { "You have $VERSION. The update keeps your library and settings." }, color = dim, fontSize = 12.sp)
+            if (kindPick == 1) f.sortedByDescending { it.second }.map { it.first }.take(30)
+            else if (kindPick == 2) s.sortedByDescending { it.second }.map { it.first }.take(30)
+            else (f + s).sortedByDescending { it.second }.map { it.first }.take(30)
+        } else emptyList()
+        @Composable
+        fun Checked() = Box(Modifier.fillMaxSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
+
+        // only what's on screen is drawn: a big Plex library is hundreds of tiles
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(28.dp)) {
+            item(key = "head") {
+                Column {
+                    Header {
+                        if (libPath.isNotEmpty()) IconBtn(Ic.back, "Up a folder", below = true) { libPath = libPath.substringBeforeLast('/', ""); endSelect() }
+                        else if (privateView) IconBtn(Ic.back, "Back to the library", below = true) { privateView = false; endSelect() }
+                        IconBtn(if (settings.gallery) Ic.list else Ic.grid, if (settings.gallery) "List view" else "Gallery view", below = true) { applySettings(settings.copy(gallery = !settings.gallery)) }
+                        IconBtn(Ic.folder, "Add a folder", below = true) { folderPicker.launch(null) }
+                        IconBtn(Ic.network, "Network", below = true) { page = "network" }
+                        IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
+                        Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
                     }
-                    if (!updateState.startsWith("downloading") && updateState != "installing") {
-                        Pill("Update") { installUpdate() }
-                        Pill("Later") { updateHidden = true; updateState = "" }
+                    update?.takeIf { !updateHidden }?.let { r ->
+                        Spacer(Modifier.height(12.dp))
+                        Row(Modifier.fillMaxWidth().background(skin.fill.copy(alpha = 0.14f), RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text("ISO Player ${r.version} is out", fontSize = 15.sp)
+                                Text(updateState.ifEmpty { "You have $VERSION. The update keeps your library and settings." }, color = dim, fontSize = 12.sp)
+                            }
+                            if (!updateState.startsWith("downloading") && updateState != "installing") {
+                                Pill("Update") { installUpdate() }
+                                Pill("Later") { updateHidden = true; updateState = "" }
+                            }
+                        }
+                    }
+                    if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
+                    if (netBusy) { Spacer(Modifier.height(10.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Looking through network shares…", color = dim, fontSize = 13.sp) } }
+                    message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
+                    if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
+                    if (libPath.isNotEmpty()) Text(libPath.replace("/", "  ›  "), Modifier.padding(top = 12.dp), fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+            item(key = "tools") {
+                Column {
+                    if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val n = selected.size + selFolders.size
+                        Text("$n selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
+                        Pill("New folder") { folderDialog = "new" }
+                        if (n > 0) Pill("Move to folder") { folderDialog = "move" }
+                        if (selected.isNotEmpty()) Pill("Remove from library") { removeSelected() }
+                        if (n > 0) Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
+                        if (selected.size == 1 && selFolders.isEmpty()) Pill("Rename") { renaming = all.firstOrNull { it.uri in selected } }
+                        if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Label as…") { labelFor = all.filter { it.uri in selected } }
+                        if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Watched") { markWatched(all.filter { it.uri in selected }, true); endSelect() }
+                        if (selected.isNotEmpty() && selFolders.isEmpty()) Pill("Not watched") { markWatched(all.filter { it.uri in selected }, false); endSelect() }
+                        if (selFolders.size == 1 && selected.isEmpty()) Pill("Rename") { folderDialog = "rename" }
+                        if (selFolders.isNotEmpty() && selected.isEmpty() && selFolders.all { it in userPaths() }) Pill("Remove folder") { removeFolders() }
+                        Pill("Select all") { selected = all.map { it.uri }.toSet() }
+                        Pill("Cancel") { endSelect() }
+                    } else Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // where from, then search and filter right beside it; sorting at the far end
+                        if (!privateView) Box(Modifier.align(Alignment.Bottom)) { PlaceTabs() }
+                        Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically) {
+                            if (searchOpen || search.isNotEmpty()) {
+                                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                                LaunchedEffect(Unit) { try { focus.requestFocus() } catch (e: Exception) { } }
+                                OutlinedTextField(search, { search = it }, Modifier.width(240.dp).focusRequester(focus), singleLine = true,
+                                    placeholder = { Text(if (privateView) "Search the shelf" else "Search", fontSize = 14.sp) },
+                                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp),
+                                    leadingIcon = { Icon(Ic.search, null, tint = dim, modifier = Modifier.size(20.dp)) },
+                                    trailingIcon = { Text("✕", Modifier.clickable { search = ""; searchOpen = false }.padding(10.dp), fontSize = 15.sp, color = dim) })
+                            } else IconBtn(Ic.search, "Search", 44.dp, below = true) { searchOpen = true }
+                            Spacer(Modifier.width(4.dp))
+                            FilterMenu()
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 2.dp))
+                            listOf("Recent", "Name", "Type").forEachIndexed { v, n -> Pill(n, settings.sortBy == v) { applySettings(settings.copy(sortBy = v)) } }
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(LocalContentColor.current.copy(alpha = 0.12f)))
+                    }
+                    // the other tabs get the same light row with their own 3D & VR only (All sets every place's at once)
+                    if (place != 3 && !selecting && !privateView) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        val on = when (place) { 1 -> settings.only3DLocal; 2 -> settings.only3DNet; else -> settings.only3DLocal && settings.only3DNet && (!Plex.linked || Plex.only3D) }
+                        DotToggle("3D & VR only", on, skin.fill) {
+                            when (place) {
+                                1 -> applySettings(settings.copy(only3DLocal = !on))
+                                2 -> applySettings(settings.copy(only3DNet = !on))
+                                else -> { applySettings(settings.copy(only3DLocal = !on, only3DNet = !on)); if (Plex.linked) { Plex.only3D = !on; plexTick++ } }
+                            }
+                        }
+                        if (hasShows && hasFilms) {
+                            Spacer(Modifier.width(14.dp))
+                            DotToggle("Films", settings.filmsShows == 1, skin.fill) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 1) 0 else 1)) }
+                            DotToggle("Shows", settings.filmsShows == 2, skin.fill) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 2) 0 else 2)) }
+                        }
+                        if (place == 0 && !on && (settings.only3DLocal || settings.only3DNet || (Plex.linked && Plex.only3D)))
+                            Text("on for " + listOfNotNull(if (settings.only3DLocal) "this headset" else null, if (settings.only3DNet) "the network" else null, if (Plex.linked && Plex.only3D) "Plex" else null).joinToString(", "), color = dim, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
+                    }
+                    // the Plex tab's own controls: the server, its libraries, 3D & VR only, and how the sync is going
+                    if (place == 3 && !selecting && !privateView) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Text((Plex.server?.name ?: "Pick a server") + "  ▾", Modifier.clip(RoundedCornerShape(6.dp)).clickable { page = "plex" }.padding(horizontal = 4.dp, vertical = 6.dp), color = dim, fontSize = 14.sp)
+                        // only libraries with something to show here: one moved wholly to the private shelf (or removed, or all flat
+                        // while 3D & VR only is on) gets no pill
+                        val showing = Plex.titles.asSequence().filter { t -> val u = Plex.uriOf(t); u !in shelf && u !in hidden }.map { it.section }.toSet()
+                        val secs = Plex.sections.filter { it.key in Plex.picked && it.key in showing }
+                        if (plexSection.isNotEmpty() && secs.none { it.key == plexSection }) LaunchedEffect(plexSection) { plexSection = "" }
+                        // the libraries slide sideways in a strip of their own when there are more than fit; the switches stay put
+                        if (secs.size > 1) {
+                            Box(Modifier.width(1.dp).height(18.dp).background(LocalContentColor.current.copy(alpha = 0.15f)))
+                            SideStrip(Modifier.weight(1f, fill = false)) {
+                                SubTab("All libraries", plexSection.isEmpty()) { plexSection = "" }
+                                secs.forEach { s -> SubTab(s.title, plexSection == s.key) { plexSection = if (plexSection == s.key) "" else s.key } }
+                            }
+                        }
+                        Box(Modifier.width(1.dp).height(18.dp).background(LocalContentColor.current.copy(alpha = 0.15f)))
+                        DotToggle("3D & VR only", Plex.only3D) { Plex.only3D = !Plex.only3D; plexTick++ }
+                        if (plexSection.isEmpty() && hasShows && hasFilms) {
+                            DotToggle("Films", settings.filmsShows == 1) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 1) 0 else 1)) }
+                            DotToggle("Shows", settings.filmsShows == 2) { applySettings(settings.copy(filmsShows = if (settings.filmsShows == 2) 0 else 2)) }
+                        }
+                        Text(when { plexBusy -> "Syncing…"; plexErr != null -> plexErr!!; Plex.picked.isEmpty() -> "Pick libraries on the Network page"
+                                plexLeft > 0 -> "Looking for 3D films… $plexLeft to go"; else -> "Synced " + ago(Plex.syncedAt) + " · tap to sync" },
+                            Modifier.clip(RoundedCornerShape(8.dp)).clickable { if (Plex.picked.isEmpty()) page = "network" else plexRefresh(false) }.padding(8.dp),
+                            color = if (plexErr != null) Color(0xFFFF8A80) else dim, fontSize = 12.sp)
                     }
                 }
             }
-            if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
-            if (netBusy) { Spacer(Modifier.height(10.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Looking through network shares…", color = dim, fontSize = 13.sp) } }
-            message?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFFF8A80)) }
-            if (!xr.available) { Spacer(Modifier.height(12.dp)); Text("No Android XR session on this device, so the 3D screen can't be shown here.", color = Color(0xFFFFCC80)) }
-            if (libPath.isNotEmpty()) Text(libPath.replace("/", "  ›  "), Modifier.padding(top = 12.dp), fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(14.dp))
-            if (selecting) Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val n = selected.size + selFolders.size
-                Text("$n selected", Modifier.padding(end = 8.dp), fontSize = 15.sp)
-                Pill("New folder") { folderDialog = "new" }
-                if (n > 0) Pill("Move to folder") { folderDialog = "move" }
-                if (selected.isNotEmpty()) Pill("Remove from library") { removeSelected() }
-                if (n > 0) Pill(if (privateView) "Move back to the library" else "Move to private") { shelveSelected() }
-                if (selected.size == 1 && selFolders.isEmpty()) Pill("Rename") { renaming = all.firstOrNull { it.uri in selected } }
-                if (selFolders.size == 1 && selected.isEmpty()) Pill("Rename") { folderDialog = "rename" }
-                if (selFolders.isNotEmpty() && selected.isEmpty() && selFolders.all { it in userPaths() }) Pill("Remove folder") { removeFolders() }
-                Pill("Select all") { selected = all.map { it.uri }.toSet() }
-                Pill("Cancel") { endSelect() }
-            } else Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                // kept small until wanted: a magnifier that opens into a search box, and a filter icon
-                if (searchOpen || search.isNotEmpty()) {
-                    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
-                    LaunchedEffect(Unit) { try { focus.requestFocus() } catch (e: Exception) { } }
-                    OutlinedTextField(search, { search = it }, Modifier.width(280.dp).focusRequester(focus), singleLine = true,
-                        placeholder = { Text(if (privateView) "Search the shelf" else "Search", fontSize = 14.sp) },
-                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp),
-                        leadingIcon = { Icon(Ic.search, null, tint = dim, modifier = Modifier.size(20.dp)) },
-                        trailingIcon = { Text("✕", Modifier.clickable { search = ""; searchOpen = false }.padding(10.dp), fontSize = 15.sp, color = dim) })
-                } else IconBtn(Ic.search, "Search", 44.dp, below = true) { searchOpen = true }
-                Spacer(Modifier.width(6.dp))
-                FilterMenu()
-                Spacer(Modifier.weight(1f))
-                Text("Sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Recent", "Name", "Type").forEachIndexed { v, n -> Pill(n, settings.sortBy == v) { applySettings(settings.copy(sortBy = v)) } } }
-            }
-            fun tap(it: Item) { if (selecting) selected = if (it.uri in selected) selected - it.uri else selected + it.uri else play(it) }
-            fun hold(it: Item) { selecting = true; selected = selected + it.uri }
-            @Composable
-            fun FolderTile(name: String, count: Int, mod: Modifier) {
-                Box(mod.aspectRatio(16f / 9f).background(skin.fill.copy(alpha = 0.10f), RoundedCornerShape(12.dp)).border(1.dp, skin.fill.copy(alpha = 0.3f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-                    Icon(Ic.folder, null, tint = skin.fill, modifier = Modifier.size(44.dp))
-                    Text("$count", Modifier.align(Alignment.BottomEnd).padding(8.dp), color = dim, fontSize = 12.sp)
+            if (cont.isNotEmpty()) item(key = "cont") {
+                // its own panel, so it reads apart from the library under it
+                Column(Modifier.fillMaxWidth().padding(bottom = 22.dp).background(skin.fill.copy(alpha = 0.05f), RoundedCornerShape(18.dp))
+                    .border(1.dp, skin.fill.copy(alpha = 0.14f), RoundedCornerShape(18.dp)).padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("Continue watching", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(10.dp))
+                        Text(when (place) { 1 -> "on this headset"; 2 -> "on the network"; 3 -> ""; else -> "from everywhere" }, color = dim, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val w = (maxWidth - 12.dp * 4) / 5
+                    androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+                        items(cont, key = { c -> "c:" + c.uri }) { it ->
+                            Box(Modifier.width(w)) {
+                                LiftTile(enabled = !busy, onClick = { playItem(it) }, onLongClick = { holdMenu = it }) {
+                                    Column {
+                                        Box(Modifier.lifted(LocalLift.current, RoundedCornerShape(12.dp))) {
+                                            Cover(it.recent?.uri ?: it.uri, it.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f), it, lift = false)
+                                            Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 34.dp, OVERLAY) { details(it) } }
+                                        }
+                                        Spacer(Modifier.height(5.dp))
+                                        val e = epOf(it)
+                                        Text(e?.show ?: it.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                                        val p = progress[it.uri]
+                                        Text((if (e != null) "S${e.season} · E${e.ep} · " else "") + (p?.takeIf { x -> x.dur > 0 && x.pos > 0 }?.let { x -> fmtLeft(x.dur - x.pos) + " left" } ?: if (e != null) "next episode" else status(it)) + (if (place == 0) " · " + placeName(it.uri).substringBefore(" · ") else ""),
+                                            color = dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
                 }
             }
-            val open = { name: String -> libPath = if (here.isEmpty()) name else "$here/$name"; endSelect() }
-            fun pathOf(name: String) = if (here.isEmpty()) name else "$here/$name"
-            fun tapFolder(name: String) { if (selecting) { val f = pathOf(name); selFolders = if (f in selFolders) selFolders - f else selFolders + f } else open(name) }
-            fun holdFolder(name: String) { selecting = true; selFolders = selFolders + pathOf(name) }
             if (subs.isNotEmpty()) {
-                if (settings.gallery) subs.entries.chunked(4).forEach { row ->
+                if (settings.gallery) items(subs.entries.toList().chunked(4), key = { "f:" + it.first().key }) { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { (name, l) ->
-                            Column(Modifier.weight(1f).combinedClickable(onClick = { tapFolder(name) }, onLongClick = { holdFolder(name) })) {
-                                Box {
-                                    FolderTile(name, l.size, Modifier.fillMaxWidth())
-                                    if (pathOf(name) in selFolders) Box(Modifier.matchParentSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
+                            Box(Modifier.weight(1f)) {
+                                LiftTile(onClick = { tapFolder(name) }, onLongClick = { holdFolder(name) }) {
+                                    Column {
+                                        Box(Modifier.lifted(LocalLift.current, RoundedCornerShape(12.dp))) {
+                                            FolderTile(name, l.size, Modifier.fillMaxWidth(), plex = l.isNotEmpty() && l.all { Plex.isPlex(it.uri) })
+                                            if (pathOf(name) in selFolders) Box(Modifier.matchParentSize()) { Checked() }
+                                        }
+                                        Spacer(Modifier.height(6.dp)); Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                        Text(if (l.isNotEmpty() && l.all { Plex.isPlex(it.uri) }) "Plex library" else "Folder", color = dim, fontSize = 12.sp)
+                                    }
                                 }
-                                Spacer(Modifier.height(6.dp)); Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text("Folder", color = dim, fontSize = 12.sp)
                             }
                         }
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
-                } else subs.forEach { (name, l) ->
+                } else items(subs.entries.toList(), key = { "f:" + it.key }) { (name, l) ->
                     Row(Modifier.fillMaxWidth().background(if (pathOf(name) in selFolders) skin.fill.copy(alpha = 0.22f) else Color.Transparent).combinedClickable(onClick = { tapFolder(name) }, onLongClick = { holdFolder(name) }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        FolderTile(name, l.size, Modifier.width(112.dp))
+                        FolderTile(name, l.size, Modifier.width(112.dp), plex = l.isNotEmpty() && l.all { Plex.isPlex(it.uri) })
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("Folder · ${l.size}", color = dim, fontSize = 13.sp) }
                     }
                 }
             }
-            if (q.isNotEmpty()) Text(if (all.isEmpty()) "Nothing matches \"${search.trim()}\"" + (if (filtersOn() > 0) " with these filters." else ".") else "${all.size} found", color = dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
-            if (all.isEmpty() && (subs.isNotEmpty() || q.isNotEmpty())) { }
-            else if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
-                else if (scanned.isEmpty() && recents.isEmpty()) "Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file."
-                else "Nothing to show with these filters. Filter → Show everything brings it all back.", color = dim)
-            else if (settings.gallery) {
-                all.chunked(4).forEach { row ->
+            item(key = "notes") {
+                Column {
+                    if (q.isNotEmpty()) Text(if (all.isEmpty()) "Nothing matches \"${search.trim()}\"" + (if (filtersOn() > 0) " with these filters." else ".") else "${shown.size} found", color = dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+                    if (all.isEmpty() && (subs.isNotEmpty() || q.isNotEmpty())) { }
+                    else if (all.isEmpty()) Text(if (privateView) "Nothing on the private shelf. Pinch and hold a title in the library, then pick Move to private."
+                        else if (place == 3 && plexLeft > 0) "Looking through your Plex films for 3D ones. They show up here as they're found."
+                        else if (scanned.isEmpty() && recents.isEmpty() && !Plex.linked) "Nothing here yet. Add a folder with the folder button and every .iso and video file in it shows up here, or open a single file."
+                        else "Nothing to show with these filters. Filter → Show everything brings it all back.", color = dim)
+                }
+            }
+            if (all.isNotEmpty()) {
+                if (settings.gallery) items(shown.chunked(4), key = { "r:" + it.first().uri }) { row ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { it ->
-                            Column(Modifier.weight(1f).combinedClickable(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) })) {
-                                Box {
-                                    Cover(it.recent?.uri ?: it.uri, it.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                                    if (it.uri in selected) Box(Modifier.matchParentSize().background(Color(0x66000000), RoundedCornerShape(12.dp)).border(3.dp, skin.fill, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Text("✓", fontSize = 34.sp, color = Color.White) }
-                                    if (!selecting) Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, "Details", 38.dp, OVERLAY) { details(it) } }
+                            Box(Modifier.weight(1f)) {
+                                LiftTile(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) }) {
+                                    Column {
+                                        val show = isShow(it.uri)
+                                        // a show: two card edges peek out above its picture; films leave the same room so rows line up
+                                        Column(Modifier.lifted(LocalLift.current, RoundedCornerShape(12.dp))) {
+                                            if (show) {
+                                                Box(Modifier.padding(horizontal = 18.dp).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)))
+                                                Spacer(Modifier.height(1.dp))
+                                                Box(Modifier.padding(horizontal = 9.dp).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)))
+                                                Spacer(Modifier.height(1.dp))
+                                            } else Spacer(Modifier.height(8.dp))
+                                            Box {
+                                                Cover(coverOf(it), it.name, Modifier.fillMaxWidth().aspectRatio(16f / 9f), if (show) null else it, versionsOf[it.uri]?.size ?: 1, lift = false)
+                                                if (picked(it)) Box(Modifier.matchParentSize()) { Checked() }
+                                                if (!selecting) Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { IconBtn(Ic.info, if (show) "Episodes" else "Details", 38.dp, OVERLAY) { if (show) play(it) else details(it) } }
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(it.title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                            // a Plex film among the others: a small amber dot instead of a label on the picture
+                                            if (Plex.isPlex(it.uri) && place != 3) { Spacer(Modifier.width(6.dp)); Box(Modifier.size(7.dp).background(PlexAmber, CircleShape)) }
+                                        }
+                                        Text(status(it) + if (q.isNotEmpty() && it.dir.isNotEmpty()) " · " + it.dir.replace("/", " › ") else "", color = dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
-                                Spacer(Modifier.height(6.dp))
-                                Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text(status(it) + if (q.isNotEmpty() && it.dir.isNotEmpty()) " · " + it.dir.replace("/", " › ") else "", color = dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
-                }
-            } else {
-                all.forEach { it ->
-                    Row(Modifier.fillMaxWidth().background(if (it.uri in selected) skin.fill.copy(alpha = 0.22f) else Color.Transparent).combinedClickable(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Cover(it.recent?.uri ?: it.uri, it.name, Modifier.width(112.dp).height(63.dp))
+                } else items(shown, key = { "l:" + it.uri }) { it ->
+                    Row(Modifier.fillMaxWidth().background(if (picked(it)) skin.fill.copy(alpha = 0.22f) else Color.Transparent).combinedClickable(enabled = !busy, onClick = { tap(it) }, onLongClick = { hold(it) }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(coverOf(it), it.name, Modifier.width(112.dp).height(63.dp))
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(it.title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (Plex.isPlex(it.uri) && place != 3) { Spacer(Modifier.width(6.dp)); Box(Modifier.size(7.dp).background(PlexAmber, CircleShape)) }
+                            }
                             Text(status(it) + if (q.isNotEmpty() && it.dir.isNotEmpty()) " · " + it.dir.replace("/", " › ") else "", color = dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        if (!selecting) IconBtn(Ic.info, "Details", 44.dp) { details(it) }
+                        if (!selecting) IconBtn(Ic.info, if (isShow(it.uri)) "Episodes" else "Details", 44.dp) { if (isShow(it.uri)) play(it) else details(it) }
                     }
                 }
             }
-            Spacer(Modifier.height(18.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = settings.alwaysResume, onCheckedChange = { applySettings(settings.copy(alwaysResume = it)) })
-                Spacer(Modifier.width(10.dp)); Text("Always resume", fontSize = 15.sp)
+            item(key = "foot") {
+                Row(Modifier.padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = settings.alwaysResume, onCheckedChange = { applySettings(settings.copy(alwaysResume = it)) })
+                    Spacer(Modifier.width(10.dp)); Text("Always resume", fontSize = 15.sp)
+                }
             }
         }
     }
@@ -1614,7 +2851,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         fun mine(n: String) = SubText.isSub(n) && n.startsWith(base, true)
         val out = ArrayList<SubSrc>()
         try {
-            if (Net.isNet(uri)) {
+            if (Plex.isPlex(uri)) Plex.subtitleFiles(uri.toString(), java.io.File(cacheDir, "plexsubs")).forEach { (l, f) -> out.add(SubSrc(l, Uri.fromFile(f).toString())) }
+            else if (Net.isNet(uri)) {
                 val segs = uri.pathSegments; val server = Net.servers[uri.host ?: ""]
                 if (server != null && segs.size >= 2) {
                     val share = segs[0]; val dir = segs.drop(1).dropLast(1).joinToString("/")
@@ -1701,7 +2939,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             extCues = cues
             // follows the movie's clock, with the subtitle delay applied
             while (extIdx == i) {
-                val pos = (exo?.currentPosition ?: if (engine != 0L) Native.position(engine) else positionMs) - (settings.subDelay * 1000).toLong()
+                val pos = (exo?.currentPosition?.plus(convOffset) ?: if (engine != 0L) Native.position(engine) else positionMs) - (settings.subDelay * 1000).toLong()
                 setCue(SubText.at(extCues, pos))
                 delay(60)
             }
@@ -1745,11 +2983,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     }
 
     /** How many of the library's filter groups leave something out. */
-    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7, settings.whereMask != 3).count { it }
+    private fun filtersOn(): Int = listOf(settings.showMask != 15, settings.watchMask != 7).count { it }
 
     /** The Filter button and its menu: kinds, watched state, and where the files are. */
     @Composable
     private fun FilterMenu() {
+        val tick = plexTick
         var open by remember { mutableStateOf(false) }
         val n = filtersOn()
         Box {
@@ -1767,11 +3006,15 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 listOf("Discs" to 1, "3D" to 4, "VR" to 2, "2D" to 8).forEach { (l, b) -> Tick(l, s.showMask and b != 0) { settings.copy(showMask = settings.showMask xor b) } }
                 Head("Watched")
                 listOf("New" to 1, "Partly watched" to 2, "Watched" to 4).forEach { (l, b) -> Tick(l, s.watchMask and b != 0) { settings.copy(watchMask = settings.watchMask xor b) } }
-                Head("Where")
-                listOf("On the headset" to 1, "On the network" to 2).forEach { (l, b) -> Tick(l, s.whereMask and b != 0) { settings.copy(whereMask = settings.whereMask xor b) } }
+                // where a title lives is the tabs above the list now
+                if (Plex.linked && place != 1 && place != 2) {
+                    Text("Plex", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp), color = PlexAmber, fontSize = 12.sp)
+                    DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = Plex.only3D, onCheckedChange = null); Spacer(Modifier.width(6.dp)); Text("Only titles that are 3D or VR", fontSize = 14.sp) } },
+                        onClick = { Plex.only3D = !Plex.only3D; plexTick++ })
+                }
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 DropdownMenuItem(text = { Text("Show everything", fontSize = 14.sp, color = if (n > 0) skin.fill else dim) }, enabled = n > 0,
-                    onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7, whereMask = 3)) })
+                    onClick = { applySettings(settings.copy(showMask = 15, watchMask = 7)) })
             }
         }
     }
@@ -1816,16 +3059,16 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     /** What's inside a video file, read from its headers, with Resume and Play. */
     @Composable
     private fun FileCard(it: Item) {
-        val pos = it.recent?.positionMs ?: 0L
+        val pos = progress[it.uri]?.let { p -> if (p.watched) 0L else p.pos } ?: it.recent?.positionMs ?: 0L
         val uri = Uri.parse(it.uri)
         val net = Net.isNet(uri)
         var info by remember(it.uri) { mutableStateOf<MediaInfo?>(null) }
         var reading by remember(it.uri) { mutableStateOf(true) }
         LaunchedEffect(it.uri) {
-            info = withContext(Dispatchers.IO) { try { openFd(uri)?.let { fd -> MediaInfo.read(fd) } } catch (e: Exception) { null } }
+            info = withContext(Dispatchers.IO) { try { if (Plex.isPlex(uri)) Plex.details(it.uri) else openFd(uri)?.let { fd -> MediaInfo.read(fd) } } catch (e: Exception) { null } }
             reading = false
         }
-        fun play(from: Long) { fileCard = null; openUri(uri, it.recent?.copy(positionMs = from) ?: if (from == 0L) null else it.recent, true) }
+        fun play(from: Long) { fileCard = null; openUri(uri, (it.recent ?: Store.Recent(it.uri, it.name, -1, 0, 0, -1)).copy(positionMs = from), true) }
         AlertDialog(onDismissRequest = { fileCard = null },
             title = { Text(it.title) },
             text = {
@@ -1839,13 +3082,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     if (pos > 0) Line("Stopped at", fmtTime(pos))
                     Line("Video", m?.video)
                     Line("HDR", m?.hdr ?: if (m != null) "SDR" else null)
-                    Line("3D", m?.threeD ?: guessLayout(it.name, 0, 0, false).takeIf { l -> l != 1 }?.let { l -> layoutNames[l] + " (from the name)" })
+                    Line("3D", tagOf(it).takeIf { t -> !t.startsWith("2D") }?.let { t -> m?.threeD ?: (t + (if (pickedLayout(it.uri) != 0) " (set by you)" else if (Plex.isPlex(it.uri) && Plex.titleOf(it.uri)?.clueKind == 3) " (read from the file)" else " (from the name)")) })
                     m?.audio?.forEachIndexed { n, a -> Line(if (n == 0) "Audio" else "", a) }
                     m?.subs?.takeIf { l -> l.isNotEmpty() }?.let { l -> Line("Subtitles", l.joinToString(", ")) }
                     Line("Size", m?.size?.takeIf { b -> b > 0 }?.let { b -> MediaInfo.fmtSize(b) })
                     Line("Bitrate", m?.bitrate?.takeIf { b -> b > 0 }?.let { b -> "%.1f Mb/s".format(b / 1_000_000.0) })
                     Line("File", it.name)
-                    Line("Where", (if (net) "Network" else "This device") + (if (it.dir.isNotBlank()) " · " + it.dir else ""))
+                    Line("Where", placeName(it.uri) + (if (it.dir.isNotBlank()) " · " + it.dir else ""))
                     if (reading) Text("Reading the file…", color = dim, fontSize = 13.sp)
                     else if (m == null) Text("Couldn't read what's inside this file.", color = dim, fontSize = 13.sp)
                 }
@@ -1855,6 +3098,48 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 TextButton(onClick = { play(0L) }) { Text(if (pos > 0) "From the start" else "Play") }
             } },
             dismissButton = { TextButton(onClick = { fileCard = null }) { Text("Close") } })
+    }
+
+    /**
+     * What a disc image holds, as far as its own files say: the main film's length, 3D, chapters, every sound and subtitle
+     * track with its language, how many titles there are, and the image file itself (size, date, where it is).
+     */
+    @Composable
+    private fun DiscDetails(d: Disc, main: Title) {
+        val u = discUri ?: return
+        var size by remember(u) { mutableStateOf(0L) }
+        var date by remember(u) { mutableStateOf(0L) }
+        LaunchedEffect(u) {
+            val (sz, dt) = withContext(Dispatchers.IO) {
+                var a = 0L; var b = 0L
+                try { contentResolver.query(u, arrayOf(OpenableColumns.SIZE, android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) { a = c.getLong(0); b = if (c.isNull(1)) 0L else c.getLong(1) } } } catch (e: Exception) { }
+                if (a <= 0) try { openFd(u)?.use { a = it.statSize } } catch (e: Exception) { }
+                a to b
+            }
+            size = sz; date = dt
+        }
+        @Composable fun Line(label: String, value: String?) {
+            if (value.isNullOrBlank()) return
+            Row(Modifier.padding(vertical = 2.dp)) { Text(label, Modifier.width(130.dp), color = dim, fontSize = 14.sp); Text(value, fontSize = 14.sp) }
+        }
+        fun track(t: Track) = listOf(Lang.name(t.lang).ifBlank { t.lang.uppercase() }.ifBlank { "Unknown" }, t.codec, t.layout).filter { it.isNotBlank() }.joinToString(" · ")
+        Spacer(Modifier.height(16.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(skin.radius.coerceAtMost(18.dp))).background(if (skin === Skins[0]) Card else skin.btn).padding(18.dp)) {
+            Text("Details", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 6.dp))
+            Line("Disc", d.name.ifBlank { null })
+            Line("Length", fmtTime(main.durationMs))
+            Line("3D", if (main.is3D) "Yes · Blu-ray 3D (H.264 with an MVC second eye)" else "No · this film plays in 2D")
+            Line("Chapters", main.chaptersMs.size.takeIf { it > 0 }?.toString())
+            main.audio.forEachIndexed { i, t -> Line(if (i == 0) "Sound" else "", track(t)) }
+            Line("Subtitles", main.subs.map { t -> Lang.name(t.lang).ifBlank { t.lang.uppercase() } }.filter { it.isNotBlank() }.distinct().joinToString(", ").ifBlank { null })
+            Line("Playlist", "%05d.mpls".format(main.playlist))
+            Line("Titles on it", "${d.titles.size}" + d.titles.count { it.is3D }.takeIf { it > 0 }?.let { " ($it in 3D)" }.orEmpty())
+            Line("Size", size.takeIf { it > 0 }?.let { MediaInfo.fmtSize(it) })
+            Line("Date", date.takeIf { it > 0 }?.let { java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(it)) })
+            Line("File", displayName(u))
+            Line("Where", placeName(u.toString()))
+        }
     }
 
     /** A name for the library only. The file keeps its own name. */
@@ -1946,6 +3231,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             when {
                 sv == null -> {
+                    PlexSection()
                     Text("Your computers", fontSize = 16.sp)
                     if (netServers.isEmpty()) Text("None yet. Scan the network, or add one by its address.", color = dim, fontSize = 13.sp)
                     netServers.values.sortedBy { it.label.lowercase() }.forEach { s ->
@@ -2054,6 +3340,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                 }
             }
+            DiscDetails(d, main)
             if (extras.isNotEmpty() || shorts.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.clickable { showOthers = !showOthers }.padding(vertical = 8.dp)) {
@@ -2162,21 +3449,57 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 else IconBtn(Ic.update, if (r != null) "Update to ${r.version}" else "Check for updates", 40.dp, if (r != null) ON else NORMAL, below = true) { if (r != null) installUpdate() else checkForUpdate(true) }
             }
             Spacer(Modifier.height(12.dp))
-            Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
-            Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
+            // in order of how often people change them: the look first, the set-and-forget things last
+            ThemeChoice(s)
+            Toggle("Theme the menus too", "The library and settings wear the same look as the player controls. Off: plain menus, themed player only.", s.themeMenus) { applySettings(s.copy(themeMenus = it)) }
             Toggle("Gallery view", "Show recent discs as a grid of covers instead of a list.", s.gallery) { applySettings(s.copy(gallery = it)) }
+            Text("Labels on covers", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("Words", "Colour dots", "Off").forEachIndexed { i, n -> Pill(n, s.coverLabels == i) { applySettings(settings.copy(coverLabels = i)) } }
+            }
+            if (s.coverLabels == 1) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                listOf(kindColor(2) to "3D", kindColor(1) to "VR", DvColour to "Dolby Vision", HdrColour to "HDR").forEach { (c, n) ->
+                    Box(Modifier.size(9.dp).background(c, CircleShape)); Text(n, color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+                }
+                Text("· a number is how many versions", color = dim, fontSize = 13.sp)
+            }
+            // Plex has a page of its own
+            val tick = plexTick
+            Row(Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(12.dp)).border(1.dp, PlexAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                .clickable { page = "plex" }.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Plex", color = PlexAmber, fontSize = 16.sp)
+                    Text(if (!Plex.linked) "Not linked" else listOfNotNull(Plex.account.ifBlank { null }, Plex.server?.name, if (Plex.only3D) "3D & VR only" else null, if (Plex.sync) "syncing" else "not syncing").joinToString(" · "), color = dim, fontSize = 13.sp)
+                }
+                Text("›", fontSize = 22.sp, color = PlexAmber)
+            }
+            Toggle("Always resume", "Tapping a movie picks up where you stopped. Off: it starts from the beginning.", s.alwaysResume) { applySettings(s.copy(alwaysResume = it)) }
+            Text("TV shows", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            TvOptions()
+            Text("When a film is in more than one place", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            Text("The same film on the headset, a share and Plex shows once, marked with how many versions it has.", color = dim, fontSize = 13.sp)
+            Row(Modifier.padding(vertical = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("Ask me", "Newest resume point", "This headset first", "Plex first").forEachIndexed { i, n -> Pill(n, s.versionRule == i) { applySettings(settings.copy(versionRule = i)) } }
+            }
             // default languages: picked automatically from the language each track is labelled with
             Choice("Default audio", "The audio track picked when a disc or file starts. A choice you make during playback still wins for that title.",
                 listOf("" to "File's own", "device" to "This device") + Lang.choices, s.prefAudio) { applySettings(settings.copy(prefAudio = it)) }
             Choice("Default subtitles", "Turned on when a disc or file starts, if it has them in this language (in the file, or a subtitle file named like movie.en.srt).",
                 listOf("" to "Off", "device" to "This device") + Lang.choices, s.prefSub) { applySettings(settings.copy(prefSub = it)) }
-            ThemeChoice(s)
-            Toggle("Theme the menus too", "The library and settings wear the same look as the player controls. Off: plain menus, themed player only.", s.themeMenus) { applySettings(s.copy(themeMenus = it)) }
+            Text("Skipping", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
+            @Composable fun Amounts(label: String, opts: List<Int>, cur: Int, set: (Int) -> Settings) =
+                Row(Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(label, fontSize = 14.sp, modifier = Modifier.width(190.dp))
+                    opts.forEach { n -> Pill(if (n >= 60) "${n / 60} min" else "$n s", cur == n) { applySettings(set(n)) } }
+                }
+            Amounts("Back button", listOf(5, 10, 15, 30, 60), s.seekBack) { settings.copy(seekBack = it) }
+            Amounts("Forward button", listOf(10, 15, 30, 60, 120), s.seekFwd) { settings.copy(seekFwd = it) }
+            Amounts("Double tap and swipe", listOf(5, 10, 15, 30), s.seekTap) { settings.copy(seekTap = it) }
             Toggle("Easy controls", "", s.easyControls) { applySettings(s.copy(easyControls = it)) }
             Column(Modifier.padding(start = 4.dp, bottom = 8.dp)) {
                 listOf("Tap the picture: show or hide the controls",
                     "Double tap the middle: play or pause",
-                    "Double tap the left or right side: back or forward 10 seconds",
+                    "Double tap the left or right side: back or forward ${s.seekTap} seconds",
                     "Pinch and drag the picture: move the screen",
                     "Point near a corner of the picture: a handle shows. Pinch it and drag to resize",
                     "Pinch and drag, then pull your hand in or push it out: the screen comes closer or goes further",
@@ -2184,11 +3507,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     "When locked, pinch and hold on the picture until the ring fills to unlock",
                     "Recenter: the screen follows your view, pinch anywhere to drop it there",
                     "Follow (the eye): the screen keeps its spot in your view and remembers it for next time",
-                    "Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip 10 seconds",
+                    "Two-finger scroll over the control bar: up for a normal screen, down for follow, sideways to skip ${s.seekTap} seconds",
                     "VR video: pinch and drag to turn it, two hands apart or together to zoom",
                     "VR video: tap to bring the controls up just under where you're looking").forEach { Text("·  $it", color = dim, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
             }
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
+            Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
             Text("Video file renderer", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
@@ -2273,11 +3597,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }) {
             if (!controlsShown) return@BoxWithConstraints
             val inWindow = drawerOpen && !xr.drawerDetached
-            val popOn = pop != 0 && !inWindow
+            val nextOn = upNext != null || skipIntroAt != null
+            val popOn = (pop != 0 || nextOn) && !inWindow
             val full = maxHeight
             val barH = if (inWindow) maxHeight * (XrScreen.BAR_H.toFloat() / XrScreen.DRAWER_H) else if (popOn) maxHeight * (XrScreen.BAR_H.toFloat() / (XrScreen.BAR_H + XrScreen.POP_H)) else maxHeight
             Column(Modifier.fillMaxSize()) {
-                if (popOn) Box(Modifier.fillMaxWidth().height(full - barH), contentAlignment = Alignment.Center) { PopRow(playerSkin) }
+                if (popOn) Box(Modifier.fillMaxWidth().height(full - barH), contentAlignment = Alignment.Center) { if (nextOn) NextUpRow() else PopRow(playerSkin) }
                 Row(Modifier.fillMaxWidth().weight(1f), verticalAlignment = Alignment.Top) {
                     Box(Modifier.weight(XrScreen.BAR_W.toFloat()).height(barH)) { if (settings.barStyle == 1) TimelineBar(t) else Bar(t, playerSkin) }
                     if (inWindow) Box(Modifier.weight(XrScreen.DRAWER_W.toFloat()).fillMaxHeight().padding(start = 14.dp)) { Drawer() }
@@ -2338,9 +3663,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (k.topSeek) Time(positionMs)
                                 IconBtn(Ic.prev, "Previous chapter", 46.dp, if (console || k.orb) GHOST else NORMAL) { seekTo(t.chaptersMs.lastOrNull { it < positionMs - 3000 } ?: 0L) }
-                                Skip("−10", -10_000)
+                                Skip("−${settings.seekBack}", -settings.seekBack * 1000L)
                                 IconBtn(if (isPlaying) Ic.pause else Ic.play, "Play or pause", if (k.orb) 72.dp else 64.dp, PLAY) { togglePlay() }
-                                Skip("+30", 30_000)
+                                Skip("+${settings.seekFwd}", settings.seekFwd * 1000L)
                                 IconBtn(Ic.next, "Next chapter", 46.dp, if (console || k.orb) GHOST else NORMAL) { t.chaptersMs.firstOrNull { it > positionMs + 1000 }?.let { seekTo(it) } }
                                 if (k.topSeek) Time(t.durationMs)
                             }
@@ -2486,67 +3811,41 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (s.showStats) StatsBlock()
-                Text("Look", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                StyleNames.withIndex().chunked(3).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, s.barStyle == v) { applySettings(s.copy(barStyle = v)) } } }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text("Screen", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                PickRow("Look", StyleNames[s.barStyle.coerceIn(0, StyleNames.size - 1)], StyleNames, s.barStyle,
+                    lead = { i -> SkinSwatch(skinFor(i)) }, font = { i -> skinFor(i).font }) { applySettings(s.copy(barStyle = it)) }
+                DrawerSection("Screen", "%.1f m wide · %.1f m away".format(s.width, s.distance)) {
                 Adjust("Size", s.width, Settings().width, 1f..8f, "%.1f m".format(s.width), true) { s.copy(width = it) }
                 Adjust("Distance", s.distance, Settings().distance, 1.2f..12f, "%.1f m".format(s.distance), true) { s.copy(distance = it) }
                 Adjust("Height", s.height, Settings().height, -1.5f..2.5f, "%+.1f m".format(s.height), true) { s.copy(height = it) }
                 Adjust("Curve", s.curve, Settings().curve, 0f..1f, if (s.curve < 0.02f) "Flat" else "%d%%".format((s.curve * 100).toInt()), true) { s.copy(curve = if (it < 0.03f) 0f else it) }
-                Spacer(Modifier.height(8.dp))
-                Text("Controls", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                }
+                DrawerSection("Controls") {
                 Adjust("In front of the screen", s.barForward, Settings().barForward, 0f..1.5f, "%.2f m".format(s.barForward), true) { s.copy(barForward = it) }
                 Adjust("Height", -s.barDrop, -Settings().barDrop, -1.2f..1.2f, "%+.2f m".format(-s.barDrop), true) { s.copy(barDrop = -it) }
-                Text("This panel", fontSize = 13.sp, color = skin.text)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Pill("By the controls", !s.drawerBeside) { applySettings(s.copy(drawerBeside = false)); xr.placeControls(controlsShown, drawerOpen) }
-                    Pill("Beside the screen", s.drawerBeside) { applySettings(s.copy(drawerBeside = true)); xr.placeControls(controlsShown, drawerOpen) }
+                PickRow("This panel", if (s.drawerBeside) "Beside the screen" else "By the controls", listOf("By the controls", "Beside the screen"), if (s.drawerBeside) 1 else 0) {
+                    applySettings(s.copy(drawerBeside = it == 1)); xr.placeControls(controlsShown, drawerOpen)
                 }
-                Spacer(Modifier.height(8.dp))
+                }
                 if (fileMode) {
-                    // cutout, as DeoVR and 4XVR do: a backdrop colour in the video turns black, which the glasses show as clear,
-                    // so the room shows through it. Kept with this video only.
-                    val k = fileKey
-                    Text("Cutout", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text("See your room through a green or blue backdrop in this video (kept with this video). The room isn't dimmed while it's on.", fontSize = 12.sp, color = dim)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Off", k.mode == 0) { setKey(k.copy(mode = 0)) }; Pill("Auto", k.mode == 4) { autoKey() }; Pill("Green screen", k.mode == 1) { setKey(k.copy(mode = 1)) } }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Blue screen", k.mode == 2) { setKey(k.copy(mode = 2)) }; Pill("Own colour", k.mode == 3) { setKey(k.copy(mode = 3)) } }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Pill(if (picking) "Tap the backdrop…" else "Pick from picture", picking) { if (picking) picking = false else startPick() }
-                        if (k.mode != 0) Box(Modifier.size(26.dp).background(Color(k.colour[0], k.colour[1], k.colour[2]), CircleShape).border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape))
+                    DrawerSection("Picture", layoutNames.getOrElse(resolvedLayout()) { "" }) {
+                    // 3D format (how two eyes are packed for a screen) and VR format (a dome around you) are separate choices
+                    val res = resolvedLayout()
+                    val flat3d = listOf(0, 1, 2, 3, 4, 5, 6, 9)
+                    val names3d = listOf("Auto", "2D (flat)", "Side by side", "Half side by side", "Over-under", "Half over-under", "MV-HEVC", "Anaglyph")
+                    val sel3d = if (fileLayout in 7..8) -1 else flat3d.indexOf(fileLayout)
+                    PickRow("3D format", when { fileLayout in 7..8 -> "Off (VR)"; fileLayout == 0 -> "Auto · " + (if (res in 7..8) "VR" else names3d[flat3d.indexOf(res).coerceAtLeast(0)]); else -> names3d[sel3d] },
+                        names3d, sel3d) { i -> fileLayout = flat3d[i]; saveFileOpts(); applyFileLayout() }
+                    val selVr = when { fileLayout == 7 -> 1; fileLayout == 8 -> 2; fileLayout == 0 && res == 7 -> 1; fileLayout == 0 && res == 8 -> 2; else -> 0 }
+                    PickRow("VR format", (if (fileLayout == 0 && res in 7..8) "Auto · " else "") + listOf("Off (a screen)", "VR180 side by side", "VR180 over-under")[selVr],
+                        listOf("Off (a screen)", "VR180 side by side", "VR180 over-under"), selVr) { i ->
+                        // back to a screen keeps the same packing of the two eyes
+                        fileLayout = when (i) { 1 -> 7; 2 -> 8; else -> when (res) { 7 -> 2; 8 -> 4; else -> if (fileLayout in 7..8) 0 else fileLayout } }
+                        saveFileOpts(); applyFileLayout()
                     }
-                    @Composable fun KeySlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, set: (Float) -> Unit) {
-                        Row(verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = skin.text); Text(shown, fontSize = 13.sp, color = dim) }
-                        Slider(value = value, onValueChange = set, valueRange = range, modifier = Modifier.height(34.dp))
-                    }
-                    if (k.mode == 3 || k.mode == 4) {
-                        val hsv = FloatArray(3).also { android.graphics.Color.RGBToHSV((k.rgb[0] * 255).toInt(), (k.rgb[1] * 255).toInt(), (k.rgb[2] * 255).toInt(), it) }
-                        fun withHsv(h: Float, sat: Float) { val c = android.graphics.Color.HSVToColor(floatArrayOf(h, sat, hsv[2].coerceAtLeast(0.6f))); setKey(k.copy(mode = 3, rgb = listOf(android.graphics.Color.red(c) / 255f, android.graphics.Color.green(c) / 255f, android.graphics.Color.blue(c) / 255f))) }
-                        KeySlider("Hue", hsv[0], 0f..360f, "%d°".format(hsv[0].toInt())) { withHsv(it, hsv[1]) }
-                        KeySlider("Saturation", hsv[1], 0f..1f, "%d%%".format((hsv[1] * 100).toInt())) { withHsv(hsv[0], it) }
-                    }
-                    if (k.mode != 0) {
-                        KeySlider("Strength", k.tol, 0.02f..0.35f, "%d%%".format((k.tol / 0.35f * 100).toInt())) { setKey(k.copy(tol = it)) }
-                        KeySlider("Edge softness", k.soft, 0.01f..0.25f, "%d%%".format((k.soft / 0.25f * 100).toInt())) { setKey(k.copy(soft = it)) }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text("Sound", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(0 to "3D sound", 1 to "Stereo mix").forEach { (v, n) -> Pill(n, s.surround == v) { setSurround(v) } } }
-                    AudioDelayRow()
-                    Text("3D sound hands 5.1 and 7.1 tracks to the system's spatializer (when it's on and takes them on this output); Stereo mix folds them to two channels in the app. Stereo tracks sound the same either way.", fontSize = 12.sp, color = dim)
-                    Spacer(Modifier.height(8.dp))
-                    Text("3D format", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text(fileInfo, fontSize = 12.sp, color = dim)
-                    layoutNames.withIndex().chunked(4).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { (v, n) -> Pill(n, fileLayout == v) { fileLayout = v; saveFileOpts(); applyFileLayout() } } } }
-                    if (resolvedLayout() == 9) {
-                        Text("Anaglyph glasses it was made for", fontSize = 13.sp, color = skin.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Red / cyan", "Green / magenta", "Amber / blue").forEachIndexed { v, n -> Pill(n, s.anaType == v) { applySettings(s.copy(anaType = v)); pushAna() } } }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("Colour", "Line up", "Black and white", "Auto (experimental)").forEachIndexed { v, n -> Pill(n, s.anaMode == v) { applySettings(s.copy(anaMode = v)); pushAna() } }
-                        }
+                    if (fileInfo.isNotBlank()) Text(fileInfo, fontSize = 12.sp, color = dim)
+                    if (res == 9) {
+                        PickRow("Glasses", listOf("Red / cyan", "Green / magenta", "Amber / blue")[s.anaType.coerceIn(0, 2)], listOf("Red / cyan", "Green / magenta", "Amber / blue"), s.anaType) { applySettings(s.copy(anaType = it)); pushAna() }
+                        PickRow("Colour", listOf("Colour", "Line up", "Black and white", "Auto (experimental)")[s.anaMode.coerceIn(0, 3)], listOf("Colour", "Line up", "Black and white", "Auto (experimental)"), s.anaMode) { applySettings(s.copy(anaMode = it)); pushAna() }
                         if (s.anaMode == 1 || s.anaMode == 3) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Line up colour", Modifier.weight(1f), fontSize = 13.sp, color = skin.text)
@@ -2562,36 +3861,71 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         }
                     }
                     if (xr.domeMode) {
-                        Text("Pinch and drag turns the video. Two hands apart pulls it in around you, together shrinks it to a little planet.", fontSize = 12.sp, color = dim)
-                        Row { Pill("Reset view") { xr.resetDome() } }
-                        Text("How wide the video was shot", fontSize = 13.sp, color = skin.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(180f, 190f, 200f, 220f, 360f).forEach { f -> Pill("%d°".format(f.toInt()), s.domeFov == f) { applySettings(s.copy(domeFov = f)); applyFileLayout() } } }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Pill("Equirectangular", !s.fisheye) { applySettings(s.copy(fisheye = false)); applyFileLayout() }
-                            Pill("Fisheye", s.fisheye) { applySettings(s.copy(fisheye = true)); applyFileLayout() }
+                        val fovs = listOf(180f, 190f, 200f, 220f, 360f)
+                        PickRow("How wide it was shot", "%d°".format(s.domeFov.toInt()), fovs.map { "%d°".format(it.toInt()) }, fovs.indexOf(s.domeFov)) { applySettings(s.copy(domeFov = fovs[it])); applyFileLayout() }
+                        PickRow("Projection", if (s.fisheye) "Fisheye" else "Equirectangular", listOf("Equirectangular", "Fisheye"), if (s.fisheye) 1 else 0) { applySettings(s.copy(fisheye = it == 1)); applyFileLayout() }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Pinch and drag turns it; two hands apart pulls it around you.", Modifier.weight(1f), fontSize = 12.sp, color = dim)
+                            Pill("Reset view") { xr.resetDome() }
                         }
                     }
-                    Text("Shape", fontSize = 13.sp, color = skin.text)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Auto", "16:9", "1.85", "2.39", "4:3").forEachIndexed { v, n -> Pill(n, fileAspect == v) { fileAspect = v; applyFileLayout() } } }
+                    val shapes = listOf("Auto", "16:9", "1.85", "2.39", "4:3")
+                    PickRow("Aspect ratio", shapes[fileAspect.coerceIn(0, shapes.size - 1)], shapes, fileAspect) { fileAspect = it; applyFileLayout() }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill("Swap eyes", fileSwap) { fileSwap = !fileSwap; saveFileOpts(); applyFileLayout() } }
                     if (fileApp) Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt()), true) { s.copy(brightness = it) }
                     Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
-                    if (extSubs.isNotEmpty()) SubsControls(s)
+                    }
+                    // cutout, as DeoVR and 4XVR do: a backdrop colour in the video turns black, which the glasses show as clear,
+                    // so the room shows through it. Kept with this video only.
+                    val ko = fileKey
+                    val cutModes = listOf(0, 4, 1, 2, 3)
+                    val cutNames = listOf("Off", "Auto", "Green screen", "Blue screen", "Own colour")
+                    DrawerSection("Cutout", cutNames[cutModes.indexOf(ko.mode).coerceAtLeast(0)]) {
+                    PickRow("Cutout", cutNames[cutModes.indexOf(ko.mode).coerceAtLeast(0)], cutNames, cutModes.indexOf(ko.mode),
+                        lead = { i -> if (cutModes[i] != 0) Box(Modifier.size(14.dp).background(KeyOpts(cutModes[i], ko.rgb).colour.let { c -> Color(c[0], c[1], c[2]) }, CircleShape)) else Spacer(Modifier.size(14.dp)) }) { i ->
+                        when (cutModes[i]) { 4 -> autoKey(); else -> setKey(ko.copy(mode = cutModes[i])) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Pill(if (picking) "Tap the backdrop…" else "Pick from picture", picking) { if (picking) picking = false else startPick() }
+                        if (ko.mode != 0) Text("Kept with this video. The room isn't dimmed while it's on.", fontSize = 12.sp, color = dim)
+                    }
+                    @Composable fun KeySlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, set: (Float) -> Unit) {
+                        Row(verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f), fontSize = 13.sp, color = skin.text); Text(shown, fontSize = 13.sp, color = dim) }
+                        Slider(value = value, onValueChange = set, valueRange = range, modifier = Modifier.height(34.dp))
+                    }
+                    if (ko.mode == 3 || ko.mode == 4) {
+                        val hsv = FloatArray(3).also { android.graphics.Color.RGBToHSV((ko.rgb[0] * 255).toInt(), (ko.rgb[1] * 255).toInt(), (ko.rgb[2] * 255).toInt(), it) }
+                        fun withHsv(h: Float, sat: Float) { val c = android.graphics.Color.HSVToColor(floatArrayOf(h, sat, hsv[2].coerceAtLeast(0.6f))); setKey(ko.copy(mode = 3, rgb = listOf(android.graphics.Color.red(c) / 255f, android.graphics.Color.green(c) / 255f, android.graphics.Color.blue(c) / 255f))) }
+                        KeySlider("Hue", hsv[0], 0f..360f, "%d°".format(hsv[0].toInt())) { withHsv(it, hsv[1]) }
+                        KeySlider("Saturation", hsv[1], 0f..1f, "%d%%".format((hsv[1] * 100).toInt())) { withHsv(hsv[0], it) }
+                    }
+                    if (ko.mode != 0) {
+                        KeySlider("Strength", ko.tol, 0.02f..0.35f, "%d%%".format((ko.tol / 0.35f * 100).toInt())) { setKey(ko.copy(tol = it)) }
+                        KeySlider("Edge softness", ko.soft, 0.01f..0.25f, "%d%%".format((ko.soft / 0.25f * 100).toInt())) { setKey(ko.copy(soft = it)) }
+                    }
+                    }
+                    DrawerSection("Sound", if (s.surround == 0) "3D sound" else "Stereo mix") {
+                    PickRow("Surround tracks", if (s.surround == 0) "3D sound" else "Stereo mix", listOf("3D sound", "Stereo mix"), s.surround) { setSurround(it) }
+                    AudioDelayRow()
+                    Text("3D sound hands 5.1 and 7.1 to the system's spatializer when it takes them on this output; Stereo mix folds them to two channels.", fontSize = 12.sp, color = dim)
+                    }
+                    if (extSubs.isNotEmpty()) DrawerSection("Subtitles") { SubsControls(s) }
                 } else {
-                Text("Picture", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Pill("3D", s.mode == 0 && !s.swapEyes) { applySettings(s.copy(mode = 0, swapEyes = false)) }
-                    Pill("Swap eyes", s.mode == 0 && s.swapEyes) { applySettings(s.copy(mode = 0, swapEyes = true)) }
-                    Pill("2D", s.mode == 1) { applySettings(s.copy(mode = 1)) }
+                val pic = if (s.mode == 1) 2 else if (s.swapEyes) 1 else 0
+                DrawerSection("Picture", listOf("3D", "3D, eyes swapped", "2D")[pic]) {
+                PickRow("Show it as", listOf("3D", "3D, eyes swapped", "2D")[pic], listOf("3D", "3D, eyes swapped", "2D"), pic) { i ->
+                    applySettings(when (i) { 0 -> s.copy(mode = 0, swapEyes = false); 1 -> s.copy(mode = 0, swapEyes = true); else -> s.copy(mode = 1) })
                 }
                 Adjust("Brightness", s.brightness, Settings().brightness, 0.1f..1f, "%d%%".format((s.brightness * 100).toInt())) { s.copy(brightness = it) }
                 Adjust("Dim surroundings", s.roomDim, Settings().roomDim, 0f..1f, "%d%%".format((s.roomDim * 100).toInt()), true) { s.copy(roomDim = it) }
                 Adjust("3D depth shift", s.convergence, Settings().convergence, -2f..2f, "%+.1f%%".format(s.convergence)) { s.copy(convergence = it) }
-                Text("Sound", fontSize = 13.sp, color = skin.text)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf(0 to "3D sound", 1 to "Stereo mix").forEach { (v, n) -> Pill(n, s.surround == v) { setSurround(v) } } }
-                AudioDelayRow()
                 Adjust("Zoom", s.zoom, Settings().zoom, 1f..1.35f, "%.2f×".format(s.zoom)) { s.copy(zoom = it) }
-                SubsControls(s)
+                }
+                DrawerSection("Sound", if (s.surround == 0) "3D sound" else "Stereo mix") {
+                PickRow("Surround tracks", if (s.surround == 0) "3D sound" else "Stereo mix", listOf("3D sound", "Stereo mix"), s.surround) { setSurround(it) }
+                AudioDelayRow()
+                }
+                DrawerSection("Subtitles") { SubsControls(s) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Pill("Reset all") { val d = Settings(); applySettings(s.copy(width = d.width, distance = d.distance, height = d.height, curve = d.curve, brightness = d.brightness, roomDim = d.roomDim, convergence = d.convergence, zoom = d.zoom, subDepth = d.subDepth, subScale = d.subScale, subShift = d.subShift, subDelay = 0f), true) }
@@ -2599,6 +3933,81 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             }
             }
+        }
+    }
+
+    /**
+     * A setting picked from a short list, kept small: its name, and the current choice in a button that opens the list right
+     * underneath (inside the panel, not a pop-up window, since this panel floats on its own in the room).
+     * [lead] draws something before each choice (a look's swatch), [font] gives a choice its own typeface.
+     */
+    @Composable
+    private fun PickRow(label: String, value: String, options: List<String>, selected: Int, lead: (@Composable (Int) -> Unit)? = null,
+                        font: ((Int) -> androidx.compose.ui.text.font.FontFamily)? = null, onPick: (Int) -> Unit) {
+        var open by remember(label) { mutableStateOf(false) }
+        val k = skin
+        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { open = !open }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f), fontSize = 14.sp)
+                Row(Modifier.background(k.fg.copy(alpha = 0.07f), RoundedCornerShape(10.dp)).border(1.dp, k.fg.copy(alpha = if (open) 0.35f else 0.16f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (lead != null && selected >= 0) { lead(selected); Spacer(Modifier.width(8.dp)) }
+                    Text(value, fontSize = 14.sp, maxLines = 1, fontFamily = if (font != null && selected >= 0) font(selected) else null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (open) "▴" else "▾", fontSize = 12.sp, color = dim)
+                }
+            }
+            if (open) Column(Modifier.padding(top = 4.dp).fillMaxWidth().background(k.fg.copy(alpha = 0.05f), RoundedCornerShape(12.dp)).padding(4.dp)) {
+                options.forEachIndexed { i, n ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (i == selected) k.fill.copy(alpha = 0.16f) else Color.Transparent)
+                        .clickable { open = false; onPick(i) }.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (lead != null) { lead(i); Spacer(Modifier.width(10.dp)) }
+                        Text(n, Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, fontFamily = font?.invoke(i))
+                        if (i == selected) Text("✓", fontSize = 14.sp, color = k.fill)
+                    }
+                }
+            }
+        }
+    }
+
+    /** A look in miniature: its panel, edge, corners and accent colour, the size of a word. */
+    @Composable
+    private fun SkinSwatch(k: Skin) {
+        val r = RoundedCornerShape(minOf(k.radius.value, 6f).dp)
+        val panel = k.panelBrush?.let { Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(it), r) } ?: Modifier.background(k.panel, r)
+        Box(Modifier.size(34.dp, 20.dp).then(panel).border(1.dp, if (k.border == Color.Transparent) k.fg.copy(alpha = 0.25f) else k.border, r).padding(4.dp)) {
+            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(0.7f).height(3.dp).background(k.fill, RoundedCornerShape(2.dp)))
+            Box(Modifier.align(Alignment.TopEnd).size(5.dp).background(k.fg, CircleShape))
+        }
+    }
+
+    /** Playing the next episode by itself: on or off, the countdown, and whether it starts with the credits. */
+    @Composable
+    private fun TvOptions() {
+        val s = settings
+        Toggle("Play the next episode by itself", "At the end of an episode the next one counts down on the controls, with Play now and Cancel.", s.autoNext) { applySettings(settings.copy(autoNext = it)) }
+        if (s.autoNext) {
+            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Countdown", fontSize = 14.sp, modifier = Modifier.padding(end = 6.dp))
+                listOf(5, 10, 20, 30).forEach { n -> Pill("$n s", s.nextCountdown == n) { applySettings(settings.copy(nextCountdown = n)) } }
+            }
+            Toggle("Start counting at the credits", "When Plex has marked where the credits start. Off: only at the very end.", s.nextAtCredits) { applySettings(settings.copy(nextAtCredits = it)) }
+        }
+    }
+
+    /** A part of the More panel that folds away: its name, a word on what it's set to while folded, and an arrow. */
+    @Composable
+    private fun DrawerSection(title: String, summary: String = "", content: @Composable () -> Unit) {
+        val open = title in drawerSections
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { drawerSections = if (open) drawerSections - title else drawerSections + title }.padding(vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(if (open) "▾" else "▸", Modifier.width(22.dp), fontSize = 14.sp, color = dim)
+                Text(title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                if (!open && summary.isNotEmpty()) Text(summary, fontSize = 12.sp, color = dim, maxLines = 1)
+            }
+            if (open) Column(Modifier.padding(start = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(skin.fg.copy(alpha = 0.08f)))
         }
     }
 

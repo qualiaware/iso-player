@@ -13,7 +13,9 @@
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:hardwareAccelerated="true"
-        android:largeHeap="true">
+        android:largeHeap="true"
+        android:usesCleartextTraffic="true"
+        android:dataExtractionRules="@xml/backup_rules">
         <property android:name="android.window.PROPERTY_XR_ACTIVITY_START_MODE" android:value="XR_ACTIVITY_START_MODE_HOME_SPACE" />
         <activity
             android:name=".MainActivity"
@@ -33,6 +35,15 @@
                 <data android:scheme="content" android:mimeType="application/vnd.efi.iso" />
                 <data android:scheme="content" android:mimeType="video/*" />
                 <data android:scheme="content" android:mimeType="application/x-matroska" />
+            </intent-filter>
+            <!-- a video link another app hands over (an "external player" option, a browser): played straight from the address -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
     </application>

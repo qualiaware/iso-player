@@ -2,22 +2,26 @@
 
 <img src="docs/icon.png" width="128" alt="ISO Player icon">
 
-MVC 3D .iso player for the Xreal Aura.
+XR media player for the Xreal Aura.
 
-This opens decrypted .iso files and plays them in 3D, on the fly, on the Aura. It plays regular 3D video files too.
+It started as an MVC 3D .iso player, and it still is one: it opens decrypted 3D Blu-ray .iso files and plays them in 3D, on the fly. It also plays 3D, VR and regular video files from the headset or your network, and your Plex library.
 
 It's early, and it has only been tested on the Aura. It's built on Android XR, so it might run on other headsets like Galaxy XR, but I haven't tried it and I'm not promising anything there.
 
 ## What it does
 
 - Opens a 3D Blu-ray .iso straight from device storage and plays it in stereo
-- Shows up under "Open with" for video files and .iso images in the Files app and elsewhere. Play once, or keep them in the library (a switch in Settings).
+- Shows up under "Open with" for video files, video links and .iso images in the Files app and elsewhere. Play once, or keep them in the library (a switch in Settings).
 - Point it at your movie folders, on the headset or on a computer or NAS on your network (SMB, with network scanning and a folder browser), and it lists every .iso and video file it finds, in one list or with their folders kept, with cover art or a frame from the video as the thumbnail
-- Search the library, sort it by recent, name or type, and filter by kind (discs, 3D, VR, 2D), watched state and where the files are
+- Plex: link your account with a code, pick your film and TV libraries, and they play the original file straight from your server, never converted, so 3D stays 3D. Resume points and watched marks sync both ways. "3D & VR only" keeps your flat films in Plex. Optional lower quality away from home (converted by Plex, in 2D), Plex's subtitle files, skip intro.
+- TV shows, from Plex or from files named like S01E02: one tile per show, seasons and episodes inside, and the next episode plays by itself after a countdown
+- Tabs for All, This headset, Network and Plex, a Continue watching row from everywhere, and the same film in more than one place shown once as its versions
+- Search the library, sort it by recent, name or type, and filter by kind (discs, 3D, VR, 2D, films, shows) and watched state
+- Covers say what a file really is (3D · MVC, VR · 180, Dolby Vision, HDR) and how far in you are, as words or colour dots, and you can correct a label when a file name gets it wrong
 - Pinch and hold a title to select it, then rename it, take it off the list, move it to the private shelf, or put it in a folder you make in the app. The files themselves are never touched.
-- Details for any video file: video, HDR, 3D, audio and subtitle tracks, size and bitrate
+- Details for any video file, Plex title or disc: video, HDR, 3D, audio and subtitle tracks, size and bitrate
 - Default audio and subtitle languages
-- A private shelf for things you'd rather keep off the main screen. Tap the "ISO Player" name at the top of the library to get there and back. It's a second list, not a vault.
+- A private shelf for things you'd rather keep off the main screen. Tap the icon at the top left of the library to get there and back. It's a second list, not a vault.
 - Video files too: MV-HEVC (including files with empty stereo flags, and Dolby Vision 3D), side-by-side, over-under and red/cyan anaglyph, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
 - Dolby Vision, including profile 5, which the app colours itself, and profile 7 remuxes, which play their HDR10 layer
 - Cutout: a green or blue backdrop in a video turns see-through, so the room shows (auto, by colour, or picked from the picture)
@@ -35,7 +39,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - A lock for hand controls, so a stray pinch doesn't move anything
 - Look at your left hand and pinch to flip follow on or off
 - VR video you can turn with a pinch and drag, and zoom with two hands
-- A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark, and the menus can wear them too.
+- A handful of looks for the controls, from a plain console strip to Windows 95 and System 7 flavored ones. All dark, and the menus can wear them too. The app's icon at the top of the library changes with the look.
 
 ## What it doesn't do
 
