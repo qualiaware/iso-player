@@ -803,6 +803,25 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             l.count { it.state == "paused" }.takeIf { it > 0 }?.let { "$it paused" }).joinToString(" · ")
     }
 
+    /** A folder in Settings: its name, where it is underneath (wrapping, never cut off), its two choices and Remove. */
+    @Composable
+    private fun FolderRow(name: String, where: String, keep: Boolean, group: Boolean, onKeep: (() -> Unit)?, onGroup: (() -> Unit)?, onRemove: () -> Unit) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.folder, null, Modifier.size(20.dp), tint = dim); Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (where.isNotBlank()) Text(where, color = dim, fontSize = 12.sp)
+                }
+                TextButton(onClick = onRemove) { Text("Remove") }
+            }
+            if (onKeep != null && onGroup != null) Row(Modifier.padding(start = 30.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Pill("Keep folder structure", keep) { onKeep() }
+                Pill("Keep main folder only", group) { onGroup() }
+            }
+        }
+    }
+
     /** Every download, by where it is: how much room each drive has, where new ones go, the quality, and each one's state. */
     @Composable
     private fun DownloadsPage() {
@@ -1058,26 +1077,42 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         2 -> netServers[uri.removePrefix("smb://").substringBefore('/')]?.label ?: "Network"
         else -> volName(volOf(uri))
     }
-    /** The storage a local file is on: "" the headset's own, else a drive's id (its UUID, as Android names it). */
+    /**
+     * The storage a local file is on: "" the headset's own, a drive's id (its UUID, as Android names it), or "app:" and the
+     * provider of a folder another app hands over (Paragon for an NTFS or exFAT drive, a cloud app), one tab per app.
+     */
     private val volMemo = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val ownStores = setOf("com.android.externalstorage.documents", "media", "com.android.providers.media.documents", "com.android.providers.downloads.documents", "downloads")
     private fun volOf(uri: String): String = volMemo.getOrPut(uri) {
         try {
             val u = Uri.parse(uri)
-            if (u.scheme == "content" && u.authority == "com.android.externalstorage.documents")
-                android.provider.DocumentsContract.getDocumentId(u).substringBefore(':').let { if (it == "primary" || it == "home") "" else it }
-            else ""
+            when {
+                u.scheme != "content" -> ""
+                u.authority == "com.android.externalstorage.documents" -> android.provider.DocumentsContract.getDocumentId(u).substringBefore(':').let { if (it == "primary" || it == "home") "" else it }
+                u.authority in ownStores -> ""
+                else -> "app:" + u.authority
+            }
         } catch (e: Exception) { "" }
     }
-    private fun volName(v: String): String = if (v.isEmpty()) "This headset" else volNames[v] ?: "A drive"
+    private fun volName(v: String): String = if (v.isEmpty()) "This headset" else volNames[v] ?: if (v.startsWith("app:")) "Another app" else "A drive"
 
     /** Which drives are plugged in, and their names (kept, so an unplugged drive is still called by its name). */
     private fun refreshVolumes() {
         val sm = getSystemService(android.os.storage.StorageManager::class.java)
         val vols = sm.storageVolumes.filter { !it.isPrimary && it.uuid != null }
         val up = vols.filter { it.state == android.os.Environment.MEDIA_MOUNTED || it.state == android.os.Environment.MEDIA_MOUNTED_READ_ONLY }.mapNotNull { it.uuid }.toSet()
-        val names = volNames + vols.associate { it.uuid!! to it.getDescription(this) }
+        // folders from other apps: named after the app, there when the app's folder still answers
+        val trees = folders.map { Uri.parse(it) }.filter { it.authority != null && it.authority !in ownStores }
+        val apps = trees.mapNotNull { t -> t.authority?.let { a -> "app:$a" to (try { packageManager.resolveContentProvider(a, 0)?.applicationInfo?.loadLabel(packageManager)?.toString() } catch (e: Exception) { null } ?: a.substringBeforeLast('.').substringAfterLast('.').replaceFirstChar { c -> c.uppercase() }) } }.toMap()
+        val names = volNames + vols.associate { it.uuid!! to it.getDescription(this) } + apps
         if (names != volNames) { volNames = names; store.putMap("volNames", names) }
-        volsUp = up
+        volsUp = up + volsUp.filter { it.startsWith("app:") }
+        if (trees.isNotEmpty()) lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) { trees.groupBy { "app:" + it.authority }.filter { (_, ts) -> ts.any { t -> try {
+                contentResolver.query(android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t)), arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { c -> c.moveToFirst() } == true
+            } catch (e: Exception) { false } } }.keys }
+            volsUp = up + ok
+        }
     }
 
     /** A drive plugged in or out: the library and the downloads catch up. */
@@ -1325,12 +1360,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         // 3D & VR only keeps flat titles out (search still finds them); Plex ones not looked at yet show once they turn out 3D.
         // Each tab has its own switch; the private shelf goes by where each title lives.
         val q = search.isBlank(); val off = offlineNow; val lv = localVol
+        val ex = if (settings.extrasWithFilm) extrasIn(out) else Extras(emptyMap(), emptySet())
+        extrasNow = ex.byOwner; val exAll = ex.all
         val onlyPlex = Plex.only3D && q; val onlyLocal = settings.only3DLocal && q; val onlyNet = settings.only3DNet && q; val onlyAll = settings.only3DAll && q
         // each title's kind and place are worked out once here (this runs over every title whenever the library changes)
         val st = settings; val tab = place; val hid = hidden; val shf = shelf; val priv = privateView; val sec = plexSection; val prog = progress
         val kindOfIt = HashMap<String, Int>()
         val vis = out.filter {
-            if (it.uri in hid || (it.uri in shf) != priv) return@filter false
+            if (it.uri in hid || (it.uri in shf) != priv || (q && it.uri in exAll)) return@filter false
             val k = kindFor(it).also { k -> kindOfIt[it.uri] = k }; val pl = placeOf(it.uri)
             ((st.showMask shr k) and 1) == 1 && (st.watchMask and watchBit(it)) != 0 && (priv || tab == 0 || pl == tab) &&
                 (!(if (!priv && tab == 0) onlyAll else when (pl) { 1 -> onlyLocal; 2 -> onlyNet; 3 -> onlyPlex; else -> false }) ||
@@ -2243,6 +2280,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 if (settings.coverLabels == 0) Row(Modifier.align(Alignment.TopStart).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (k != 3) Chip(tag, kindColor(k)) else if (tag != "2D") Chip(tag.removePrefix("2D · "))
                     if (versions > 1) Chip("$versions versions")
+                    extrasNow[item.uri]?.size?.let { n -> Chip(if (n == 1) "1 extra" else "$n extras") }
                 } else if (settings.coverLabels == 1) {
                     // just colours: the kind, then Dolby Vision or HDR, and the number of versions
                     val dots = listOfNotNull(if (k == 3 || tag == "Disc") null else kindColor(k), if (tag.endsWith("DV")) DvColour else if (tag.endsWith("HDR")) HdrColour else null)
@@ -2575,6 +2613,84 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
     private fun isEp(it: Item) = epOf(it) != null
+
+    // ---- extras: trailers, featurettes, deleted scenes and the like, kept with their film (Plex and Jellyfin name them this way)
+
+    /** Where a file is, as a path from its drive or share ("" for files that aren't in a folder the app knows). */
+    private val pathMemo = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun pathOf(uri: String): String = pathMemo.getOrPut(uri) {
+        try { when {
+            Net.isNet(uri) -> Uri.decode(uri.removePrefix("smb://"))
+            uri.startsWith("content://") && android.provider.DocumentsContract.isDocumentUri(this, Uri.parse(uri)) ->
+                android.provider.DocumentsContract.getDocumentId(Uri.parse(uri)).takeIf { it.contains('/') } ?: ""
+            else -> ""
+        } } catch (e: Exception) { "" }
+    }
+    /** Folders that only ever hold extras, and words that do when a film sits next to the folder ("Other" alone could be films). */
+    private val extraDirs = setOf("extras", "featurettes", "featurette", "behind the scenes", "behindthescenes", "deleted scenes", "deletedscenes", "trailers",
+        "special features", "specialfeatures", "bonus features", "bonus material", "bonus", "samples", "sample", "making of")
+    private val maybeExtraDirs = setOf("other", "others", "scenes", "shorts", "interviews", "extra", "trailer", "bts")
+    private val extraFile = Regex("(?i)(?:^|[._\\-]|\\s-\\s?)(trailer|teaser|featurette|behindthescenes|behind[ ._-]the[ ._-]scenes|deleted(?:[ ._-]?scene)?|interview|scene|short|other|extra|sample|making[ ._-]of)s?[ ._-]?\\d{0,2}$")
+    private fun extraKind(w: String): String { val x = w.lowercase().replace(Regex("[ ._-]+"), " ")
+        return when {
+            x.startsWith("trailer") || x.startsWith("teaser") -> "Trailers"; x.startsWith("featurette") -> "Featurettes"
+            x.startsWith("behind") || x.startsWith("making") || x == "bts" -> "Behind the scenes"; x.startsWith("deleted") -> "Deleted scenes"
+            x.startsWith("interview") -> "Interviews"; x.startsWith("scene") -> "Scenes"; x.startsWith("short") -> "Shorts"; x.startsWith("sample") -> "Samples"
+            else -> "Extras"
+        } }
+
+    /** The extras found in a list, and the film each belongs to (its kind with it). */
+    private class Extras(val byOwner: Map<String, List<Pair<Item, String>>>, val all: Set<String>)
+    @Volatile private var extrasNow: Map<String, List<Pair<Item, String>>> = emptyMap()
+
+    private fun extrasIn(list: List<Item>): Extras {
+        class C(val it: Item, val dir: String, val base: String)
+        val cs = list.mapNotNull { val p = pathOf(it.uri); if (p.isEmpty() || isEp(it)) null else C(it, p.substringBeforeLast('/', ""), p.substringAfterLast('/').substringBeforeLast('.')) }
+        // each extra: its kind, the folder its film would be in, and whether its name alone settles it
+        class X(val c: C, val kind: String, val home: String, val sure: Boolean)
+        val xs = ArrayList<X>(); val isX = HashSet<C>()
+        for (c in cs) {
+            val m = extraFile.find(c.base)
+            if (m != null) { xs.add(X(c, extraKind(m.groupValues[1]), c.dir, true)); isX.add(c); continue }
+            val parts = c.dir.split('/')
+            for (i in parts.indices.reversed()) {
+                val w = parts[i].lowercase().replace(Regex("[._-]+"), " ").trim()
+                if (w in extraDirs || w in maybeExtraDirs) { xs.add(X(c, extraKind(w), parts.take(i).joinToString("/"), w in extraDirs)); isX.add(c); break }
+            }
+        }
+        if (xs.isEmpty()) return Extras(emptyMap(), emptySet())
+        val films = cs.filter { it !in isX }.groupBy { it.dir }
+        val by = HashMap<String, MutableList<Pair<Item, String>>>(); val all = HashSet<String>()
+        for (x in xs) {
+            val near = films[x.home].orEmpty()
+            if (near.isEmpty() && !x.sure) continue          // "Other" with no film beside it: a folder of films, not extras
+            all.add(x.c.it.uri)
+            val owner = near.firstOrNull { x.c.base.startsWith(it.base, true) } ?: near.singleOrNull() ?: near.minByOrNull { it.base.lowercase() } ?: continue
+            by.getOrPut(owner.it.uri) { mutableListOf() }.add(x.c.it to x.kind)
+        }
+        return Extras(by.mapValues { (_, l) -> l.sortedWith(compareBy({ it.second }, { it.first.title.lowercase() })) }, all)
+    }
+
+    /** A film's extras, by kind: tap one to play it. */
+    @Composable
+    private fun ExtraFiles(uri: String) {
+        val l = extrasNow[uri].orEmpty()
+        if (l.isEmpty()) return
+        Column(Modifier.padding(top = 12.dp)) {
+            Text("Extras", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            l.groupBy { it.second }.forEach { (kind, items) ->
+                Text(kind, color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+                items.forEach { (x, _) ->
+                    val p = progress[x.uri]
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { fileCard = null; playItem(x) }.padding(vertical = 6.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Ic.play, null, Modifier.size(16.dp), tint = skin.fill); Spacer(Modifier.width(10.dp))
+                        Text(x.title.replace(extraFile, "").trim(' ', '-', '.', '_').ifBlank { x.title }, Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (p?.watched == true) Text("✓", color = skin.fill, fontSize = 14.sp) else if ((p?.pos ?: 0L) > 0) Text(fmtTime(p!!.pos), color = dim, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
     private fun isShow(uri: String) = uri.startsWith("show://")
     private fun epOrder(l: List<Item>) = l.groupBy { (epOf(it)?.season ?: 0) to (epOf(it)?.ep ?: 0) }
         .map { (_, copies) -> copies.maxByOrNull { progress[it.uri]?.at ?: 0L } ?: copies[0] }
@@ -2796,6 +2912,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Choice("Remove from Continue watching") { markWatched(listOf(it), false) }
                     Choice("Mark as watched") { markWatched(listOf(it), true) }
                     Choice("Play from the start") { playItem(it, true) }
+                    extrasNow[it.uri]?.size?.let { n -> Choice(if (n == 1) "The extra" else "The $n extras") { details(it) } }
                     if (downloadable(it.uri)) Downloads.of(it.uri).let { d ->
                         when {
                             d == null -> Choice("Download to the headset") { download(listOf(it)) }
@@ -3521,6 +3638,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     Line("Bitrate", m?.bitrate?.takeIf { b -> b > 0 }?.let { b -> "%.1f Mb/s".format(b / 1_000_000.0) })
                     Line("File", it.name)
                     Line("Where", placeName(it.uri) + (if (it.dir.isNotBlank()) " · " + it.dir else ""))
+                    ExtraFiles(it.uri)
                     if (reading) Text("Reading the file…", color = dim, fontSize = 13.sp)
                     else if (m == null) Text("Couldn't read what's inside this file.", color = dim, fontSize = 13.sp)
                 }
@@ -3773,6 +3891,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             }
             DiscDetails(d, main)
+            discUri?.let { ExtraFiles(it.toString()) }
             if (extras.isNotEmpty() || shorts.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.clickable { showOthers = !showOthers }.padding(vertical = 8.dp)) {
@@ -3972,6 +4091,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
             }
             Toggle("Left hand pinch for follow", "Look at your left hand and pinch to turn follow on or off. Hand tracking only runs while a movie is playing.", s.handToggle) { applySettings(s.copy(handToggle = it)) }
+            Toggle("Extras go with their film", "Trailers, featurettes, deleted scenes and the like (in folders like Extras or Featurettes, or named like Film-trailer.mkv) stay off the library and are listed with their film. Search still finds them.", s.extrasWithFilm) { applySettings(s.copy(extrasWithFilm = it)) }
             Toggle("Keep files opened from other apps", "When you open a movie with ISO Player from the Files app or another app, add it to the library. Off: it plays once and isn't kept.", s.keepOpened) { applySettings(s.copy(keepOpened = it)) }
             Toggle("Mirror the curved picture", "Only if text looks backwards when the screen is curved.", s.meshVariant != 0) { applySettings(s.copy(meshVariant = if (it) 1 else 0), true) }
             Toggle("Show playback stats", "Decode time, dropped frames and placement details in the screen drawer.", s.showStats) { applySettings(s.copy(showStats = it)) }
@@ -3991,13 +4111,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Text("Every .iso and video file in these folders (and their subfolders) shows up in the library. \"Keep folder structure\" keeps their folders; \"Keep main folder only\" puts every movie from it, from all its subfolders, in one folder named after it.", color = dim, fontSize = 13.sp)
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) addFolder(uri) }
             folders.filter { (it in privFolders) == privateView }.forEach { f ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(folderLabel(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Pill("Keep folder structure", f in keepFolders) { toggleKeep(f) }
-                    Spacer(Modifier.width(6.dp))
-                    Pill("Keep main folder only", f in groupFolders) { toggleGroup(f) }
-                    TextButton(onClick = { removeFolder(f) }) { Text("Remove") }
-                }
+                // the folder's own name, and under it where it is, in plain steps ("Samsung T7 › Movies › 3D")
+                val path = try { android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f)).substringAfter(':', "") } catch (e: Exception) { "" }
+                val vol = try { volOf(android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(f), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(f))).toString()) } catch (e: Exception) { "" }
+                FolderRow(path.trim('/').substringAfterLast('/').ifBlank { volName(vol) }, (listOf(volName(vol)) + path.trim('/').split('/').filter { it.isNotBlank() }.dropLast(1)).joinToString("  ›  "),
+                    f in keepFolders, f in groupFolders, { toggleKeep(f) }, { toggleGroup(f) }, { removeFolder(f) })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
                 Pill("Add folder") { folderPicker.launch(null) }
@@ -4006,15 +4124,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             Text("Network", fontSize = 16.sp, modifier = Modifier.padding(top = 10.dp))
             Text("Folders and files added from computers on your network, with the same two choices: keep their folders, or one library folder named after each.", color = dim, fontSize = 13.sp)
             netSources.filter { (it.key in privFolders) == privateView }.forEach { src ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(src.label(netServers), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!src.file) {
-                        Pill("Keep folder structure", src.keep) { setNetFolders(src, !src.keep, false) }
-                        Spacer(Modifier.width(6.dp))
-                        Pill("Keep main folder only", src.key in groupFolders) { setNetFolders(src, false, src.key !in groupFolders) }
-                    }
-                    TextButton(onClick = { removeSource(src) }) { Text("Remove") }
-                }
+                val steps = listOf(netServers[src.server]?.label ?: "?", src.share) + src.path.trim('/').split('/').filter { it.isNotBlank() }
+                FolderRow(steps.last(), steps.dropLast(1).joinToString("  ›  "), src.keep, src.key in groupFolders,
+                    if (src.file) null else ({ setNetFolders(src, !src.keep, false) }), if (src.file) null else ({ setNetFolders(src, false, src.key !in groupFolders) }), { removeSource(src) })
             }
             if (netServers.isNotEmpty()) Text("Computers: " + netServers.values.joinToString(", ") { it.label } + ". Manage them on the network page.", color = dim, fontSize = 13.sp)
             Row(Modifier.padding(vertical = 6.dp)) { Pill("Open the network page") { page = "network" } }

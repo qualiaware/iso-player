@@ -180,7 +180,7 @@ object Downloads {
         val vol = docId.substringBefore(':'); val folder = docId.substringAfter(':', "").substringAfterLast('/')
         val volName = try {
             ctx.getSystemService(StorageManager::class.java).storageVolumes.firstOrNull { v -> (if (v.isPrimary) "primary" else v.uuid) == vol }?.getDescription(ctx)
-        } catch (e: Exception) { null } ?: if (vol == "primary") "This headset" else "Drive"
+        } catch (e: Exception) { null } ?: if (tree.authority != "com.android.externalstorage.documents") (try { ctx.packageManager.resolveContentProvider(tree.authority ?: "", 0)?.applicationInfo?.loadLabel(ctx.packageManager)?.toString() } catch (e: Exception) { null } ?: "Another app") else if (vol == "primary") "This headset" else "Drive"
         val pl = Place(java.util.UUID.randomUUID().toString().take(8), volName + if (folder.isNotEmpty()) " › $folder" else "", tree.toString())
         synchronized(lock) { places = places + pl; up = up + (pl.id to true); save() }
         return pl
