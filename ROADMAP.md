@@ -79,7 +79,7 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 ## Done in 0.13.1
 
 - MV-HEVC files with empty stereo view flags, and Dolby Vision 3D (profile 20), play in 3D
-- Updates from GitHub, with a switch
+- Updates from GitHub, with a switch (Update right from Settings in 0.13.2)
 
 ## Next
 
