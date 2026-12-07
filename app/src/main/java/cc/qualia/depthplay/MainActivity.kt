@@ -948,7 +948,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 for (g in tracks.groups) {
                     for (i in 0 until g.length) {
                         val f = g.getTrackFormat(i)
-                        if (g.type == C.TRACK_TYPE_VIDEO && ((f.sampleMimeType ?: "") + (f.codecs ?: "")).contains("mv-hevc", true)) vidMv = true
+                        // 3D: MV-HEVC, or Dolby Vision profile 20 left as Dolby Vision for a decoder that does it
+                        if (g.type == C.TRACK_TYPE_VIDEO && (((f.sampleMimeType ?: "") + (f.codecs ?: "")).contains("mv-hevc", true) || Regex("dv[a-z0-9]{2}\\.0?20\\b").containsMatchIn(f.codecs ?: ""))) vidMv = true
                         if (g.type == C.TRACK_TYPE_VIDEO && g.isTrackSelected(i)) {
                             vidDv5 = f.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION && Regex("dv[h][e1]\\.0?5\\b").containsMatchIn(f.codecs ?: "")
                             if (vidDv5 != DvTap.active) DvTap.reset(vidDv5)

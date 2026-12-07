@@ -112,8 +112,10 @@ class ThreeDTest {
 
     @Test fun dolbyVision3dReadsAsMvHevc() {
         val dv20 = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION).setCodecs("dvh1.20.06").build()
-        assertEquals(MimeTypes.VIDEO_MV_HEVC, ThreeDExtractors.fix(dv20).sampleMimeType)
+        assertEquals(MimeTypes.VIDEO_MV_HEVC, ThreeDExtractors.fix(dv20, dvDecoder = false).sampleMimeType)
         val dv8 = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION).setCodecs("dvh1.08.06").build()
-        assertEquals(MimeTypes.VIDEO_DOLBY_VISION, ThreeDExtractors.fix(dv8).sampleMimeType)
+        assertEquals(MimeTypes.VIDEO_DOLBY_VISION, ThreeDExtractors.fix(dv8, dvDecoder = false).sampleMimeType)
+        // a device whose own Dolby Vision decoder takes profile 20 gets the track as Dolby Vision, colours and all
+        assertEquals(MimeTypes.VIDEO_DOLBY_VISION, ThreeDExtractors.fix(dv20, dvDecoder = true).sampleMimeType)
     }
 }

@@ -126,9 +126,23 @@ class ThreeDExtractors : ExtractorsFactory {
     }
 
     companion object {
-        /** Dolby Vision profile 20 (MV-HEVC), or a Dolby Vision track the file marks as stereo: MV-HEVC. */
-        fun fix(f: Format): Format {
-            if (f.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION) return f
+        /**
+         * A Dolby Vision decoder on this device that takes profile 20 (3D). None does today (the Aura has no Dolby Vision
+         * decoder at all); if a system update brings one, it does the colours itself, so the track is left as Dolby Vision.
+         * Android's Dolby Vision profile constants are one bit per profile number.
+         */
+        val dvDecoderFor3d: Boolean by lazy {
+            try {
+                android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).codecInfos.orEmpty().any { ci ->
+                    !ci.isEncoder && ci.supportedTypes.any { t -> t.equals(MimeTypes.VIDEO_DOLBY_VISION, true) &&
+                        ci.getCapabilitiesForType(t).profileLevels.any { it.profile == 1 shl 20 } }
+                }.also { if (it) Log.i("isoplayer", "3D file: this device has a Dolby Vision decoder for profile 20") }
+            } catch (t: Throwable) { false }
+        }
+
+        /** Dolby Vision profile 20 (MV-HEVC), or a Dolby Vision track the file marks as stereo: MV-HEVC, unless a decoder here does it. */
+        fun fix(f: Format, dvDecoder: Boolean = dvDecoderFor3d): Format {
+            if (f.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION || dvDecoder) return f
             val p20 = Regex("dv[a-z0-9]{2}\\.0?20\\b").containsMatchIn(f.codecs ?: "")
             val stereo = f.stereoMode == C.STEREO_MODE_INTERLEAVED_LEFT_PRIMARY || f.stereoMode == C.STEREO_MODE_INTERLEAVED_RIGHT_PRIMARY
             if (!p20 && !stereo) return f
