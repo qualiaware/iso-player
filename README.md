@@ -18,7 +18,7 @@ It's early, and it has only been tested on the Aura. It's built on Android XR, s
 - Details for any video file: video, HDR, 3D, audio and subtitle tracks, size and bitrate
 - Default audio and subtitle languages
 - A private shelf for things you'd rather keep off the main screen. Tap the "ISO Player" name at the top of the library to get there and back. It's a second list, not a vault.
-- Video files too: MV-HEVC, side-by-side, over-under and red/cyan anaglyph, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
+- Video files too: MV-HEVC (including files with empty stereo flags, and Dolby Vision 3D), side-by-side, over-under and red/cyan anaglyph, in MKV, MP4 or MOV, with manual overrides when auto-detect gets it wrong
 - Dolby Vision, including profile 5, which the app colours itself, and profile 7 remuxes, which play their HDR10 layer
 - Cutout: a green or blue backdrop in a video turns see-through, so the room shows (auto, by colour, or picked from the picture)
 - 3D VR180 video files, with options for wider lenses (190, 200, 220, 360) and fisheye
@@ -53,6 +53,8 @@ adb install -r ISOPlayer-x.y.apk
 ```
 
 Or just open the APK on the device. It's made for the Aura. Other Android XR devices are untested.
+
+From 0.13.1 on, the app can update itself: it checks GitHub for a newer release now and then and offers it in the library (Android asks before installing). There's a switch for it in Settings.
 
 ## Performance
 

@@ -88,6 +88,7 @@ data class Settings(
     val barForward: Float = 0.08f,   // metres the control bar floats in front of the screen
     val barDrop: Float = 0f,         // metres the control bar hangs lower than right under the screen
     val drawerBeside: Boolean = false, // More panel beside the screen's right edge instead of at the end of the bar
+    val autoUpdate: Boolean = true,  // look for a newer release on GitHub now and then (and offer it; Android asks before installing)
     val vrBarAtGaze: Boolean = true, // VR video: the controls come up under wherever the viewer looks
     val surround: Int = 0,           // surround tracks: 0 3D sound through the system's spatializer when it can take them, 1 always a stereo mix
 )
@@ -147,7 +148,7 @@ class Store(private val ctx: Context) {
                 o.optBoolean("hudSet", false), o.optDouble("hudX", 0.0).toFloat(), o.optDouble("hudY", 0.0).toFloat(), o.optDouble("hudZ", -1.0).toFloat(),
                 o.optDouble("hudDist", 2.0).toFloat(), o.optDouble("hudWidth", 1.6).toFloat())
                 .copy(prefAudio = o.optString("prefAudio", ""), prefSub = o.optString("prefSub", ""), appPointer = o.optBoolean("appPointer", false),
-                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), vrBarAtGaze = o.optBoolean("vrBarAtGaze", true))
+                    barForward = o.optDouble("barForward", d.barForward.toDouble()).toFloat(), barDrop = o.optDouble("barDrop", 0.0).toFloat(), drawerBeside = o.optBoolean("drawerBeside", false), surround = o.optInt("surround", 0), vrBarAtGaze = o.optBoolean("vrBarAtGaze", true), autoUpdate = o.optBoolean("autoUpdate", true))
         } catch (e: Exception) { Settings() }
     }
 
@@ -159,7 +160,7 @@ class Store(private val ctx: Context) {
             .put("alwaysResume", s.alwaysResume).put("keepOpened", s.keepOpened).put("galleryView", s.gallery).put("easy", s.easyControls).put("smoothCurve", s.smoothCurve).put("barStyle", s.barStyle).put("themeMenus", s.themeMenus).put("curveMirror", s.meshVariant)
             .put("sortBy", s.sortBy).put("showMask", s.showMask).put("subDelay", s.subDelay.toDouble()).put("domeFov", s.domeFov.toDouble()).put("fisheye", s.fisheye).put("handToggle", s.handToggle).put("followDim", s.followDim.toDouble()).put("anaType", s.anaType).put("anaMode2", s.anaMode).put("anaShift", s.anaShift.toDouble()).put("fileRenderer", s.fileRenderer)
             .put("hudSet", s.hudSet).put("hudX", s.hudX.toDouble()).put("hudY", s.hudY.toDouble()).put("hudZ", s.hudZ.toDouble()).put("hudDist", s.hudDist.toDouble()).put("hudWidth", s.hudWidth.toDouble())
-            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("appPointer", s.appPointer).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("vrBarAtGaze", s.vrBarAtGaze)
+            .put("prefAudio", s.prefAudio).put("prefSub", s.prefSub).put("appPointer", s.appPointer).put("barForward", s.barForward.toDouble()).put("barDrop", s.barDrop.toDouble()).put("drawerBeside", s.drawerBeside).put("surround", s.surround).put("vrBarAtGaze", s.vrBarAtGaze).put("autoUpdate", s.autoUpdate)
         p.edit().putString("settings", o.toString()).apply()
     }
 

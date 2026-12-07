@@ -70,7 +70,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.13.0"
+private const val VERSION = "0.13.1"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }
@@ -122,6 +122,38 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var names by mutableStateOf(mapOf<String, String>())     // library names the person chose; files stay as they are
     private var renaming by mutableStateOf<Item?>(null)
     private var fileCard by mutableStateOf<Item?>(null)                // a video file's details card
+    // ---- updates from GitHub releases
+    private var update by mutableStateOf<Updater.Release?>(null)        // a newer release, when there is one
+    private var updateState by mutableStateOf("")                       // "", "checking", "downloading 42%", "installing", or a message
+    private var updateHidden by mutableStateOf(false)
+
+    /** Looks for a newer release, at most twice a day unless [now]. */
+    private fun checkForUpdate(now: Boolean = false) {
+        val p = getSharedPreferences("depthplay", MODE_PRIVATE)
+        val last = p.getLong("updateChecked", 0L)
+        if (!now && (!settings.autoUpdate || System.currentTimeMillis() - last < 12 * 3600_000L)) return
+        if (now) updateState = "checking"
+        lifecycleScope.launch {
+            val r = withContext(Dispatchers.IO) { Updater.latest(VERSION) }
+            p.edit().putLong("updateChecked", System.currentTimeMillis()).apply()
+            if (r != null && Updater.newer(r.version, VERSION)) { update = r; updateHidden = false; if (now) updateState = "" }
+            else if (now) updateState = if (r == null) "Couldn't reach GitHub just now." else "You have the latest version."
+        }
+    }
+
+    /** Downloads the newer release and hands it to Android's installer (which asks first). */
+    private fun installUpdate() {
+        val r = update ?: return
+        if (!Updater.canInstall(this)) { updateState = "Allow ISO Player to install apps on the page that opens, then come back and tap Update again."; Updater.askToAllow(this); return }
+        updateState = "downloading 0%"
+        lifecycleScope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) { Updater.download(this@MainActivity, r) { f -> runOnUiThread { updateState = "downloading ${(f * 100).toInt()}%" } } }
+                updateState = "installing"
+                Updater.install(this@MainActivity, apk) { msg -> runOnUiThread { updateState = msg ?: "" } }
+            } catch (e: Exception) { updateState = "The download didn't finish (${e.message ?: e.javaClass.simpleName})." }
+        }
+    }
     // Folders made in the app: their paths ("Kids", "Kids/Pixar"), one set for the library and one for the private shelf,
     // and which folder each title was put in (overrides where scanning found it; "" is the top of the library).
     private var userFolders by mutableStateOf(setOf<String>())         // "m:<path>" library, "p:<path>" private shelf
@@ -280,6 +312,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             MaterialTheme(colorScheme = darkColorScheme(primary = k.fill, onPrimary = Color.Black, surface = k.panel, onSurface = k.fg, background = k.panel, onBackground = k.fg, secondaryContainer = k.btn, onSecondaryContainer = k.fg)) { Root() }
         }
         intent?.let { openFromApp(it) }
+        try { java.io.File(cacheDir, "update.apk").delete() } catch (e: Exception) { }
+        checkForUpdate()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -875,8 +909,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val rf = PlayerRenderers(this, surroundOut); renderers = rf
         loadAudioDelay()
         val p = ExoPlayer.Builder(this, rf).apply {
-            if (Net.isNet(uri)) {
-                setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(Net.Factory()))
+            // MP4s get the 3D fixes (ThreeD.kt): stereo view flags some files leave empty, and Dolby Vision 3D read as MV-HEVC
+            val net = Net.isNet(uri)
+            val source: androidx.media3.datasource.DataSource.Factory = if (net) Net.Factory() else androidx.media3.datasource.DefaultDataSource.Factory(this@MainActivity)
+            val mp4 = listOf(".mp4", ".m4v", ".mov").any { name.endsWith(it, true) }
+            setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(if (mp4) StereoFixDataSource.Factory(source) else source, ThreeDExtractors()))
+            if (net) {
                 // a bigger buffer (in bytes) for a share: the default 144 MB is under 5 s of an 8K VR180 file at 240 Mb/s,
                 // too little to ride out a Wi-Fi dip. Fits in the large heap the manifest asks for.
                 setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder().setTargetBufferBytes(256 shl 20).build())
@@ -1393,6 +1431,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 IconBtn(Ic.network, "Network", below = true) { page = "network" }
                 IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
                 Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
+            }
+            update?.takeIf { !updateHidden }?.let { r ->
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth().background(skin.fill.copy(alpha = 0.14f), RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("ISO Player ${r.version} is out", fontSize = 15.sp)
+                        Text(updateState.ifEmpty { "You have $VERSION. The update keeps your library and settings." }, color = dim, fontSize = 12.sp)
+                    }
+                    if (!updateState.startsWith("downloading") && updateState != "installing") {
+                        Pill("Update") { installUpdate() }
+                        Pill("Later") { updateHidden = true; updateState = "" }
+                    }
+                }
             }
             if (busy) { Spacer(Modifier.height(16.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(10.dp)); Text("Reading disc…") } }
             if (netBusy) { Spacer(Modifier.height(10.dp)); Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Looking through network shares…", color = dim, fontSize = 13.sp) } }
@@ -2069,6 +2120,13 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             Text("Auto starts on one thread and moves to several if the picture stalls.", color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(20.dp))
+            Toggle("Check for updates", "Now and then, ask GitHub whether there's a newer ISO Player and offer it in the library. Nothing about you or your library is sent. Android asks before installing.", s.autoUpdate) { applySettings(s.copy(autoUpdate = it)) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pill(if (updateState == "checking") "Checking…" else "Check now") { checkForUpdate(true) }
+                val shown = when { update != null && updateState.isEmpty() -> "${update!!.version} is out: see the top of the library."; updateState == "checking" -> ""; else -> updateState }
+                if (shown.isNotEmpty()) Text(shown, color = dim, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(10.dp))
             Text("ISO Player $VERSION · github.com/qualiaware/iso-player", color = Color(0xFF6F7B87), fontSize = 12.sp)
             Text("For discs you own. Plays unencrypted images only and has no way to decrypt anything.", color = Color(0xFF6F7B87), fontSize = 12.sp)
         }

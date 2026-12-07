@@ -76,6 +76,11 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - Folders made in the library, Keep main folder only, a details card for video files, default languages
 - Faster network reading for 8K VR, early seeks and resume over the network
 
+## Done in 0.13.1
+
+- MV-HEVC files with empty stereo view flags, and Dolby Vision 3D (profile 20), play in 3D
+- Updates from GitHub, with a switch
+
 ## Next
 
 - **HDR tone mapping options** for HDR10 and HLG files (Dolby Vision profile 5 already gets the app's own tone mapping), with a choice of curves, a brightness target and dithering so gradients don't band.

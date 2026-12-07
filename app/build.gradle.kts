@@ -12,8 +12,8 @@ android {
         applicationId = "cc.qualia.depthplay"
         minSdk = 34
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.13.0"
+        versionCode = 27
+        versionName = "0.13.1"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release") } }
     }
@@ -34,6 +34,8 @@ android {
         release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName(if (ks != null) "release" else "debug") }
     }
     buildFeatures { compose = true }
+    // unit tests run Media3 parsers on the desktop: Android calls they make (logging) just return defaults
+    testOptions { unitTests.isReturnDefaultValues = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 
