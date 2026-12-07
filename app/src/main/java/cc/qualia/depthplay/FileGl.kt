@@ -5,6 +5,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -115,6 +116,19 @@ class FileGl {
     /** Why Dolby Vision can't be shown properly here, or empty. */
     val dvStatus: String get() = dovi.status
     val dvProblem: String get() = if (doviOk) "" else dovi.error.ifEmpty { "no OpenGL ES 3" }
+    /**
+     * The eyes come one after the other from the decoder (a folded MV-HEVC stream, see [Fold]): left, then right, as separate
+     * pictures. Each is drawn, with its colour processing, into a texture of its own, and the pair goes to the screen when
+     * the right one has come.
+     */
+    @Volatile var seq = false
+    private val eyeTex = IntArray(2); private val eyeFbo = IntArray(2); private var eyeW = 0; private var eyeH = 0; private var eyeBits = 0
+    private var progBlit = 0
+    private var leftPts = -1L; private var lastEye = 1; private var flat = true; private var haveEyes = false
+    /** Pairs shown, and left pictures shown on their own because no right one followed (paused after a seek, or one was dropped). */
+    @Volatile var pairs = 0L; private set
+    @Volatile var lonelyLefts = 0L; private set
+    private val lonely = Runnable { if (!dead && seq && haveEyes) try { flat = true; lonelyLefts++; present() } catch (t: Throwable) { error = t.toString() } }
     /** False draws one eye across the whole surface, for a flat 2D screen. */
     @Volatile var twoEyes = true
     @Volatile var frames = 0L; private set
@@ -162,6 +176,7 @@ class FileGl {
         Log.i("isoplayer", "filegl: P3 surfaces ${if (p3Ok) "yes" else "no"}, PQ surfaces ${if (pqOk) "yes" else "no"}, 10-bit config ${cfg10 != null}")
         Log.i("isoplayer", "filegl: es3=$gles3 dolby vision shader=" + (if (doviOk) "ok" else dovi.error))
         try { progMatch = program(VERT, HEAD + MATCH); progFill = program(VERT, HEAD + FILL) } catch (t: Throwable) { error = "anaglyph match: $t"; progMatch = 0 }
+        try { progBlit = program(VERT, "precision mediump float; varying vec2 vUv; uniform sampler2D uT; void main() { gl_FragColor = texture2D(uT, vUv); }") } catch (t: Throwable) { Log.i("isoplayer", "filegl: blit shader: $t"); progBlit = 0 }
         try { progDepth = program(VERT, HEAD + DEPTH) } catch (t: Throwable) { Log.i("isoplayer", "filegl: depth shader: $t"); progDepth = 0 }
         val t = IntArray(1); GLES20.glGenTextures(1, t, 0); tex = t[0]
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
@@ -235,13 +250,79 @@ class FileGl {
             val out = if (win != EGL14.EGL_NO_SURFACE) win else idle
             EGL14.eglMakeCurrent(dpy, out, out, ctx)
             st?.updateTexImage(); st?.getTransformMatrix(mtx); haveFrame = true
-            if (dv == 1) rpu = DvTap.forFrame(st?.timestamp ?: 0L)
-            draw()
+            if (dv == 1 || seq) rpu = DvTap.forFrame(st?.timestamp ?: 0L)
+            if (seq && progBlit != 0) eyeFrame(DvTap.lastPts) else draw()
         } catch (t: Throwable) { error = t.toString() }
+    }
+
+    /** One eye's picture has come: [pts] is its time, whose last two bits say which eye (0 left, 2 right). */
+    private fun eyeFrame(pts: Long) {
+        val eye = if (pts >= 0) (if ((pts and 3L) == 2L) 1 else 0) else 1 - lastEye
+        lastEye = eye
+        val bits = if (outBits == 10 && gles3) 10 else 8
+        val w = srcW.coerceIn(16, 4096); val hh = srcH.coerceIn(16, 4096)
+        if (eyeTex[0] == 0 || eyeW != w || eyeH != hh || eyeBits != bits) {
+            if (eyeTex[0] != 0) { GLES20.glDeleteTextures(2, eyeTex, 0); GLES20.glDeleteFramebuffers(2, eyeFbo, 0) }
+            GLES20.glGenTextures(2, eyeTex, 0); GLES20.glGenFramebuffers(2, eyeFbo, 0)
+            for (e in 0..1) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, eyeTex[e])
+                if (bits == 10) GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGB10_A2, w, hh, 0, GLES20.GL_RGBA, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, null)
+                else GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, hh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR); GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE); GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, eyeFbo[e])
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, eyeTex[e], 0)
+                GLES20.glClearColor(0f, 0f, 0f, 1f); GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            }
+            eyeW = w; eyeH = hh; eyeBits = bits; haveEyes = false
+            Log.i("isoplayer", "filegl: eye textures ${w}x$hh, $bits bits")
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, eyeFbo[eye])
+        GLES20.glViewport(0, 0, eyeW, eyeH)
+        val r = rpu
+        if (dv == 1 && doviOk && r != null) {
+            GLES20.glUseProgram(dovi.prog)
+            GLES20.glEnableVertexAttribArray(0); GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, QUAD)
+            dovi.use(r, peakNits, tex, mtx, 0, 0f, brightness); GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        } else if (dv == 1 && doviOk) {
+            GLES20.glClearColor(0f, 0f, 0f, 1f); GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)      // no metadata yet: black, not purple and green
+        } else {
+            GLES20.glUseProgram(prog); common(prog)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uPacking"), 0); GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uGain"), brightness)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uKeyOn"), 0f); GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), 3)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uEye"), 0f)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        haveEyes = true
+        h.removeCallbacks(lonely)
+        if (eye == 0) {
+            leftPts = pts
+            if (!twoEyes) { flat = true; present() } else h.postDelayed(lonely, 90)      // a right picture normally follows within half a frame
+        } else if (twoEyes && (pts < 0 || leftPts < 0 || pts - leftPts in 1..60_000)) { flat = false; pairs++; present() }
+        // a right picture whose left one was dropped isn't shown: the two eyes would be from different moments
+    }
+
+    /** The two eye textures to the screen, side by side (or the left one alone: [flat]). */
+    private fun present() {
+        if (win == EGL14.EGL_NO_SURFACE || !haveEyes) return
+        EGL14.eglMakeCurrent(dpy, win, win, ctx)
+        val q = IntArray(2)
+        EGL14.eglQuerySurface(dpy, win, EGL14.EGL_WIDTH, q, 0); EGL14.eglQuerySurface(dpy, win, EGL14.EGL_HEIGHT, q, 1)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glUseProgram(progBlit)
+        GLES20.glEnableVertexAttribArray(0); GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, QUAD)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glUniform1i(GLES20.glGetUniformLocation(progBlit, "uT"), 0)
+        fun eye(e: Int) { GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, eyeTex[if (flat) 0 else e]); GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4) }
+        if (twoEyes) for (e in 0..1) { GLES20.glViewport(if (e == 0) 0 else q[0] / 2, 0, q[0] / 2, q[1]); eye(if (swap) 1 - e else e) }
+        else { GLES20.glViewport(0, 0, q[0], q[1]); eye(0) }
+        EGL14.eglSwapBuffers(dpy, win)
+        frames++
     }
 
     private fun draw() {
         if (win == EGL14.EGL_NO_SURFACE) return
+        if (seq && progBlit != 0) { present(); return }
         EGL14.eglMakeCurrent(dpy, win, win, ctx)
         val q = IntArray(2)
         EGL14.eglQuerySurface(dpy, win, EGL14.EGL_WIDTH, q, 0); EGL14.eglQuerySurface(dpy, win, EGL14.EGL_HEIGHT, q, 1)

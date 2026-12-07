@@ -206,6 +206,31 @@ class Store(private val ctx: Context) {
         val a = JSONArray()
         list.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
         p.edit().putString("recents", a.toString()).apply()
+        // The list above is the short "recently opened" one. The place itself (title on the disc, position, sound and
+        // subtitle track) is also kept for every file, so it's still there after a dozen other things have been opened.
+        try {
+            val o = JSONObject(p.getString("places", "{}")!!)
+            o.put(r.uri, JSONObject().put("name", r.name).put("title", r.title).put("pos", r.positionMs).put("audio", r.audio).put("sub", r.sub).put("at", System.currentTimeMillis()))
+            if (o.length() > 3000) o.keys().asSequence().toList().sortedBy { o.optJSONObject(it)?.optLong("at") ?: 0L }.take(o.length() - 2500).forEach { o.remove(it) }
+            p.edit().putString("places", o.toString()).apply()
+        } catch (e: Exception) { }
+    }
+
+    /** Where the viewer was in this file: from the recents, else from the place kept for every file (by address, or by [name]). */
+    fun place(uri: String, name: String? = null): Recent? {
+        val rs = recents()
+        rs.firstOrNull { it.uri == uri }?.let { return it }
+        try {
+            val o = JSONObject(p.getString("places", "{}")!!)
+            o.optJSONObject(uri)?.let { return Recent(uri, it.optString("name"), it.optInt("title", -1), it.optLong("pos", 0), it.optInt("audio", 0), it.optInt("sub", -1)) }
+            if (name != null) {
+                rs.firstOrNull { it.name == name }?.let { return it }
+                var best: Recent? = null; var at = -1L
+                for (k in o.keys()) { val v = o.optJSONObject(k) ?: continue; if (v.optString("name") == name && v.optLong("at") > at) { at = v.optLong("at"); best = Recent(k, name, v.optInt("title", -1), v.optLong("pos", 0), v.optInt("audio", 0), v.optInt("sub", -1)) } }
+                return best
+            }
+        } catch (e: Exception) { }
+        return if (name != null) rs.firstOrNull { it.name == name } else null
     }
 
     /**
@@ -232,5 +257,6 @@ class Store(private val ctx: Context) {
         val a = JSONArray()
         recents().filter { it.uri != uri }.forEach { a.put(JSONObject().put("uri", it.uri).put("name", it.name).put("title", it.title).put("pos", it.positionMs).put("audio", it.audio).put("sub", it.sub)) }
         p.edit().putString("recents", a.toString()).apply()
+        try { val o = JSONObject(p.getString("places", "{}")!!); if (o.has(uri)) { o.remove(uri); p.edit().putString("places", o.toString()).apply() } } catch (e: Exception) { }
     }
 }

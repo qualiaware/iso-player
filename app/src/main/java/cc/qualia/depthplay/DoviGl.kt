@@ -124,11 +124,15 @@ class DoviGl {
         val smax = (if (d.l1Max > 0) d.l1Max else d.sourceMaxPq.takeIf { it > 0 } ?: 3079) / 4095.0
         val tmax = pqOetf(HdrOut.toneTarget / 10000.0)
         GLES20.glUniform4f(loc("uTone"), smin.toFloat(), smax.toFloat(), tmax.toFloat(), if (smax > tmax) 1f else 0f)
-        GLES20.glUniform1f(loc("uScale"), (10000.0 / HdrOut.targetNits).toFloat())
+        // A grade that never goes above the SDR white (Dolby Vision 3D is mastered to 100 nits) would sit at half brightness:
+        // its own peak is white then. The grade's peak, not the scene's, so the level doesn't move from scene to scene.
+        val grade = if (d.sourceMaxPq > 0) pqEotf(d.sourceMaxPq / 4095.0) * 10000 else 0.0
+        val white = if (!HdrOut.pq && grade > 0 && grade < HdrOut.targetNits) grade.coerceAtLeast(100.0) else HdrOut.targetNits.toDouble()
+        GLES20.glUniform1f(loc("uScale"), (10000.0 / white).toFloat())
         GLES20.glUniform1i(loc("uPq"), if (HdrOut.pq) 1 else 0)
         if (key != lastKey) {
             val peak = pqEotf(smax) * 10000
-            status = toneWords(peak, smax > tmax)
+            status = if (white < HdrOut.targetNits) "low-light grade (peak %.0f nits), shown with %.0f nits as white".format(peak, white) + " · " + HdrOut.name else toneWords(peak, smax > tmax)
         }
         if (key != lastKey) Log.i("isoplayer", "dovi gl: scene L1 ${d.l1Min}/${d.l1Avg}/${d.l1Max}, $status")
         last = r; lastKey = key

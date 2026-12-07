@@ -95,34 +95,117 @@ class StereoFixDataSource(private val inner: DataSource) : DataSource {
     }
 }
 
-/** The usual extractors, with a Dolby Vision MV-HEVC track reported as MV-HEVC. */
-class ThreeDExtractors : ExtractorsFactory {
+/**
+ * The usual extractors, with a Dolby Vision MV-HEVC track reported as MV-HEVC, or, with [fold] and where the stream
+ * allows it, folded into a plain HEVC stream ([Fold]) so the app's own renderer gets both eyes and can apply the
+ * Dolby Vision colours. Only tracks whose base layer is IPT (the purple and green kind) are folded.
+ */
+class ThreeDExtractors(private val fold: Boolean = false) : ExtractorsFactory {
     private val inner = DefaultExtractorsFactory()
     override fun createExtractors(): Array<Extractor> = inner.createExtractors().map { wrap(it) }.toTypedArray()
     override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> =
         inner.createExtractors(uri, responseHeaders).map { wrap(it) }.toTypedArray()
 
     private fun wrap(e: Extractor): Extractor = object : Extractor {
+        private var output: Output? = null
         override fun sniff(input: ExtractorInput) = e.sniff(input)
-        override fun init(output: ExtractorOutput) = e.init(Output(output))
+        override fun init(output: ExtractorOutput) { val o = Output(output, fold); this.output = o; e.init(o) }
         override fun read(input: ExtractorInput, seekPosition: PositionHolder) = e.read(input, seekPosition)
-        override fun seek(position: Long, timeUs: Long) = e.seek(position, timeUs)
+        override fun seek(position: Long, timeUs: Long) { output?.seek(); e.seek(position, timeUs) }
         override fun release() = e.release()
         override fun getUnderlyingImplementation(): Extractor = e.underlyingImplementation
     }
 
-    private class Output(private val out: ExtractorOutput) : ExtractorOutput {
-        override fun track(id: Int, type: Int): TrackOutput = Track(out.track(id, type))
+    private class Output(private val out: ExtractorOutput, private val fold: Boolean) : ExtractorOutput {
+        private val tracks = ArrayList<Track>()
+        override fun track(id: Int, type: Int): TrackOutput = Track(out.track(id, type), fold && type == C.TRACK_TYPE_VIDEO).also { tracks.add(it) }
         override fun endTracks() = out.endTracks()
         override fun seekMap(seekMap: SeekMap) = out.seekMap(seekMap)
+        fun seek() { for (t in tracks) t.seek() }
     }
 
-    private class Track(private val out: TrackOutput) : TrackOutput {
-        override fun format(format: Format) = out.format(fix(format))
-        override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int) = out.sampleData(input, length, allowEndOfInput, sampleDataPart)
-        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) = out.sampleData(data, length, sampleDataPart)
-        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) = out.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+    private class Track(private val out: TrackOutput, private val mayFold: Boolean) : TrackOutput {
+        private var folder: Fold? = null          // set while a track is being looked at, or is being folded
+        private var pending: Format? = null       // a candidate's format, held back until its first sample shows whether it folds
+        private var buf = ByteArray(1 shl 20); private var n = 0
+        private var halfUs = 20_000L
+        private var errors = 0
+
+        override fun format(format: Format) {
+            if (folder != null && pending == null) return          // already folding: the format was announced
+            if (mayFold && pending == null && candidate(format)) {
+                val f = Fold()
+                try { for (csd in format.initializationData) f.addParams(csd) } catch (t: Throwable) { Log.i("isoplayer", "3D fold: header not usable ($t)"); out.format(fix(format)); return }
+                folder = f; pending = format
+                if (format.frameRate > 1f) halfUs = (500_000f / format.frameRate).toLong()
+                try { if (f.ready()) decide(null, 0, 0L, 0, null) } catch (t: Throwable) { giveUp(t.toString()) }
+                return
+            }
+            out.format(fix(format))
+        }
+
+        private fun giveUp(why: String) {
+            Log.i("isoplayer", "3D fold: not folding this track ($why), the system plays it as MV-HEVC")
+            val f = pending; pending = null; folder = null
+            if (f != null) out.format(fix(f))
+        }
+
+        /** With the parameter sets known (from the header, or the first sample [s]): fold, or leave the track as it was. */
+        private fun decide(s: ByteArray?, size: Int, timeUs: Long, flags: Int, crypto: TrackOutput.CryptoData?) {
+            val f = folder ?: return; val fmt = pending ?: return
+            val pics = if (s != null) try { f.fold(s, size) } catch (t: Throwable) { giveUp(t.toString()); pass(s, size, timeUs, flags, crypto); return } else null
+            if (s != null && (pics.isNullOrEmpty() || !f.ready())) { giveUp("no pictures or parameter sets in the first sample"); pass(s, size, timeUs, flags, crypto); return }
+            if (!f.ready()) return                                   // header alone wasn't enough: wait for the first sample
+            if (f.matrix != 15) { giveUp("colour matrix ${f.matrix}, not IPT"); if (s != null) pass(s, size, timeUs, flags, crypto); return }
+            pending = null
+            foldReorder = f.reorder.coerceIn(0, 8)
+            Log.i("isoplayer", "3D fold: Dolby Vision 3D track ${fmt.codecs} ${f.width}x${f.height} folded into plain HEVC (left, copy, right), B-frame depth ${f.reorder}")
+            out.format(fmt.buildUpon().setSampleMimeType(MimeTypes.VIDEO_H265).setCodecs(null).setInitializationData(listOf(f.header())).setLabel(FOLD_LABEL)
+                .setStereoMode(Format.NO_VALUE).setMaxInputSize(if (fmt.maxInputSize > 0) fmt.maxInputSize + 8192 else Format.NO_VALUE).build())
+            if (pics != null) emit(pics, timeUs, flags, crypto)
+        }
+
+        private fun pass(s: ByteArray, size: Int, timeUs: Long, flags: Int, crypto: TrackOutput.CryptoData?) {
+            out.sampleData(ParsableByteArray(s, size), size); out.sampleMetadata(timeUs, flags, size, 0, crypto)
+        }
+
+        // left at the sample's time, right half a frame later: two pictures given the same moment would be released for the
+        // same screen refresh, and the player skips the second of those. The time's last two bits say which picture it is.
+        private fun emit(pics: List<Fold.Pic>, timeUs: Long, flags: Int, crypto: TrackOutput.CryptoData?) {
+            val base = timeUs and 3L.inv()
+            for (p in pics) {
+                val t = when (p.kind) { 0 -> base; 1 -> base + 1; else -> ((base + halfUs) and 3L.inv()) + 2 }
+                out.sampleData(ParsableByteArray(p.data), p.data.size)
+                out.sampleMetadata(t, if (p.kind == 0) flags else flags and C.BUFFER_FLAG_KEY_FRAME.inv(), p.data.size, 0, crypto)
+            }
+        }
+
+        private fun room(more: Int) { if (n + more > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, n + more)) }
+
+        override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+            if (folder == null) return out.sampleData(input, length, allowEndOfInput, sampleDataPart)
+            room(length)
+            val r = input.read(buf, n, length)
+            if (r == C.RESULT_END_OF_INPUT) { if (allowEndOfInput) return C.RESULT_END_OF_INPUT; throw java.io.EOFException() }
+            n += r; return r
+        }
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            if (folder == null) { out.sampleData(data, length, sampleDataPart); return }
+            room(length); data.readBytes(buf, n, length); n += length
+        }
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+            val f = folder
+            if (f == null) { out.sampleMetadata(timeUs, flags, size, offset, cryptoData); return }
+            val start = n - offset - size
+            if (start < 0) { n = 0; return }
+            val s = buf.copyOfRange(start, start + size)
+            System.arraycopy(buf, n - offset, buf, 0, offset); n = offset
+            if (pending != null) { decide(s, size, timeUs, flags, cryptoData); return }
+            try { emit(f.fold(s, size), timeUs, flags, cryptoData) }
+            catch (t: Throwable) { if (errors++ < 5) Log.i("isoplayer", "3D fold: a sample at ${timeUs / 1000} ms couldn't be folded and was left out ($t)") }
+        }
         override fun durationUs(durationUs: Long) = out.durationUs(durationUs)
+        fun seek() { n = 0; folder?.reset() }
     }
 
     companion object {
@@ -140,12 +223,24 @@ class ThreeDExtractors : ExtractorsFactory {
             } catch (t: Throwable) { false }
         }
 
-        /** Dolby Vision profile 20 (MV-HEVC), or a Dolby Vision track the file marks as stereo: MV-HEVC, unless a decoder here does it. */
-        fun fix(f: Format, dvDecoder: Boolean = dvDecoderFor3d): Format {
-            if (f.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION || dvDecoder) return f
+        /**
+         * A track worth looking into for folding: Dolby Vision 3D as below, or any MV-HEVC track (a Dolby Vision 3D file's track
+         * is often announced as plain MV-HEVC). Whether it is folded is settled by its first sample: only pictures in Dolby
+         * Vision's own colours (IPT) are, so ordinary MV-HEVC and Apple's spatial videos go on to the system as before.
+         */
+        fun candidate(f: Format, dvDecoder: Boolean = dvDecoderFor3d): Boolean = f.sampleMimeType == MimeTypes.VIDEO_MV_HEVC || dvStereo(f, dvDecoder)
+
+        /** Dolby Vision profile 20 (MV-HEVC), or a Dolby Vision track the file marks as stereo, with no decoder here that does it. */
+        fun dvStereo(f: Format, dvDecoder: Boolean = dvDecoderFor3d): Boolean {
+            if (f.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION || dvDecoder) return false
             val p20 = Regex("dv[a-z0-9]{2}\\.0?20\\b").containsMatchIn(f.codecs ?: "")
             val stereo = f.stereoMode == C.STEREO_MODE_INTERLEAVED_LEFT_PRIMARY || f.stereoMode == C.STEREO_MODE_INTERLEAVED_RIGHT_PRIMARY
-            if (!p20 && !stereo) return f
+            return p20 || stereo
+        }
+
+        /** Such a track is read as MV-HEVC. */
+        fun fix(f: Format, dvDecoder: Boolean = dvDecoderFor3d): Format {
+            if (!dvStereo(f, dvDecoder)) return f
             Log.i("isoplayer", "3D file: Dolby Vision track ${f.codecs} (stereo mode ${f.stereoMode}) read as MV-HEVC")
             return f.buildUpon().setSampleMimeType(MimeTypes.VIDEO_MV_HEVC).setCodecs(null).build()
         }
