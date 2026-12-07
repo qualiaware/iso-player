@@ -71,7 +71,7 @@ import org.json.JSONObject
 
 private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
 private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
-private const val VERSION = "0.13.2"
+private const val VERSION = "0.13.3"
 
 /** Player control styles in menu order: index 1 is the bare timeline, the rest are skins of the strip. */
 private val StyleNames = listOf("Console strip", "Timeline") + Skins.drop(1).map { it.name }

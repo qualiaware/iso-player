@@ -12,8 +12,8 @@ android {
         applicationId = "cc.qualia.depthplay"
         minSdk = 34
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.13.2"
+        versionCode = 29
+        versionName = "0.13.3"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release") } }
     }

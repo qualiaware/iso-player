@@ -81,6 +81,10 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 - MV-HEVC files with empty stereo view flags, and Dolby Vision 3D (profile 20), play in 3D
 - Updates from GitHub, with a switch (Update right from Settings in 0.13.2)
 
+## Done in 0.13.3
+
+- Library search and a filter menu, Back that steps back inside the app, tidier Settings with a theme picker that shows each theme
+
 ## Next
 
 - **HDR tone mapping options** for HDR10 and HLG files (Dolby Vision profile 5 already gets the app's own tone mapping), with a choice of curves, a brightness target and dithering so gradients don't band.
