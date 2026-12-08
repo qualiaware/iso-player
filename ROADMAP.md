@@ -103,6 +103,10 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - Downloads and offline: Plex films, episodes and seasons, and files from shares, to the headset or a plugged-in drive, named the way media apps expect, with Plex's subtitles; they play from the copy and sync back to Plex. Offline mode, by hand or by itself. Local and Network sub-tabs (drives, apps like Paragon, computers) that can be renamed, extras kept with their film, the More panel on either side, and a Network row in the stats.
 
+## Done in 0.15.1
+
+- Downloads carry on with the glasses asleep, progress in the library header, Up next with arrows to change the order (moved ahead, it takes over), sorting for finished downloads, and Recenter that works in a dark room.
+
 ## Next
 
 - Versions for TV episodes (the same episode on Plex and a share shown once).
