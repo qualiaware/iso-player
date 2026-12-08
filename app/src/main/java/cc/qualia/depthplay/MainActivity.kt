@@ -829,6 +829,38 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             l.count { it.state == "paused" }.takeIf { it > 0 }?.let { "$it paused" }).joinToString(" · ")
     }
 
+    /**
+     * In the library's header while anything is downloading: how far the current round of downloads has got, as a share of
+     * its bytes and as files done of files, with a thin bar under it. Tapping it opens Downloads.
+     */
+    @Composable
+    private fun DownloadsChip() {
+        val l = Downloads.list
+        val open = l.filter { it.active }
+        if (open.isEmpty()) return
+        // this round: what's still to come, and what finished since the oldest of those was asked for
+        val from = open.minOf { it.at }
+        val round = l.filter { it.active || (it.done && it.at >= from) }
+        val total = round.sumOf { it.size.coerceAtLeast(0) }
+        val got = round.sumOf { if (it.done) it.size.coerceAtLeast(0) else it.got.coerceAtMost(it.size.coerceAtLeast(it.got)) }
+        val frac = if (total > 0) (got.toFloat() / total).coerceIn(0f, 1f) else 0f
+        val going = open.any { it.state == "going" }
+        val done = round.count { it.done }
+        val label = (if (going) "${(frac * 100).toInt()}%" else "Waiting") + " · $done/${round.size}"
+        Column(Modifier.clip(RoundedCornerShape(10.dp)).clickable { page = "downloads" }.background(PlexAmber.copy(alpha = 0.14f)).padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.download, "Downloads", Modifier.size(16.dp), tint = PlexAmber)
+                Spacer(Modifier.width(5.dp))
+                Text(label, fontSize = 13.sp, maxLines = 1, softWrap = false)
+            }
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.width(78.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x33FFFFFF))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(frac.coerceAtLeast(0.02f)).background(PlexAmber))
+            }
+        }
+    }
+
     /** A folder in Settings: its name, where it is underneath (wrapping, never cut off), its two choices and Remove. */
     @Composable
     private fun FolderRow(name: String, where: String, keep: Boolean, group: Boolean, onKeep: (() -> Unit)?, onGroup: (() -> Unit)?, onRemove: () -> Unit) {
@@ -2375,7 +2407,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 }
                 // downloaded to the headset (a small arrow), or how far along the download is
                 Downloads.of(item.uri)?.let { d ->
-                    Row(Modifier.align(Alignment.TopEnd).padding(6.dp).background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(6.dp)).padding(horizontal = 5.dp, vertical = 2.dp),
+                    // bottom right, just above the watched bar: the top right corner belongs to the details button
+                    Row(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 16.dp).background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(6.dp)).padding(horizontal = 5.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(Ic.download, if (d.done) "Downloaded" else "Downloading", tint = if (!d.done) PlexAmber else Color.White.copy(alpha = if (Downloads.isUp(d.place)) 0.92f else 0.35f), modifier = Modifier.size(13.dp))
                         if (!d.done) Text(" " + when (d.state) { "paused" -> "paused"; "failed" -> "!"; "queued" -> "…"; else -> "${(d.fraction * 100).toInt()}%" },
@@ -2859,7 +2892,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                     val d = Downloads.of(v.uri)
                     if (d != null && !d.done) Text(when (d.state) { "paused" -> "Paused"; "failed", "waiting" -> "Waiting"; "queued" -> "Queued"; else -> "${(d.fraction * 100).toInt()}%" },
-                        color = accent, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
+                        color = accent, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp, end = 14.dp))
                     if (epWatched(v)) Text("✓", color = accent, fontSize = 18.sp, modifier = Modifier.padding(horizontal = 10.dp))
                     // download: the arrow; downloaded, it's lit (pinch it for the choices, Remove among them)
                     if (downloadable(v.uri)) IconBtn(if (d?.done == true) Ic.downloaded else Ic.download, when { d == null -> "Download"; d.done -> "Downloaded · choices"; else -> "Downloading · cancel" }, 40.dp) {
@@ -3184,6 +3217,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         IconBtn(Ic.network, "Network", below = true) { page = "network" }
                         IconBtn(Ic.gear, "Settings", below = true) { page = "settings" }
                         Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open file") }
+                        DownloadsChip()
                     }
                     update?.takeIf { !updateHidden }?.let { r ->
                         Spacer(Modifier.height(12.dp))
