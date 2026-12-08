@@ -444,8 +444,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         try { contentResolver.releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
     }
 
+    override fun onStart() { super.onStart(); xr.watchTracking(true) }
+
     override fun onStop() {
         super.onStop()
+        xr.watchTracking(false)
         if (upNext != null) { upNextJob?.cancel(); upNext = null; upNextDeclined = true }
         if (playingTitle != null && isPlaying) { pbPlay(false); isPlaying = false }
         saveResume()
@@ -2087,7 +2090,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
 
     private fun doRecenter() {
         if (playingTitle == null) return
-        xr.recenter(); applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen)
+        xr.recenter(asked = true); applySettings(settings, true); xr.placeControls(controlsShown, drawerOpen)
     }
 
     /** Recenter, held on: the screen rides wherever the viewer looks, and the next pinch anywhere drops it there. */

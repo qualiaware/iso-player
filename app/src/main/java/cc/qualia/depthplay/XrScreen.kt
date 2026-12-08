@@ -228,19 +228,81 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         } catch (e: Throwable) { null }
     }
 
+    // ---- when the glasses lose their place (a dark room: the cameras see too little), tracking falls back to turning only.
+    // The pose is then not "tracking", but if it still turns with the head its direction is good enough to put the screen in front.
+    private var looseRot: Quaternion? = null
+    private var looseTurnedAt = 0L
+    private var lastState: TrackingState? = null
+    private var lastStateLog = 0L
+    private var watching = false
+    private val watchTick = object : Runnable {
+        override fun run() {
+            if (!watching) return
+            sampleTracking()
+            ui.postDelayed(this, 200)
+        }
+    }
+    /** Watches head tracking a few times a second, so a recenter in the dark knows whether the direction is still live. */
+    fun watchTracking(on: Boolean) {
+        if (on == watching) return
+        watching = on; ui.removeCallbacks(watchTick)
+        if (on) ui.post(watchTick)
+    }
+    private fun sampleTracking() {
+        val s = session ?: return
+        try {
+            val state = ArDevice.getInstance(s).state.value
+            val now = System.currentTimeMillis()
+            val r = state.devicePose.rotation
+            val was = looseRot
+            if (was == null || angleBetween(was, r) > 0.3f) { looseRot = r; looseTurnedAt = now }
+            if (state.trackingState != lastState || (state.trackingState != TrackingState.TRACKING && now - lastStateLog > 5000)) {
+                val f = state.devicePose.forward
+                Log.i(TAG, "tracking: ${state.trackingState} turning ${if (now - looseTurnedAt < 2000) "live" else "still"}, looking %.2f,%.2f,%.2f at %s".format(f.x, f.y, f.z, state.devicePose.translation))
+                lastState = state.trackingState; lastStateLog = now
+            }
+        } catch (t: Throwable) { }
+    }
+    private fun angleBetween(a: Quaternion, b: Quaternion): Float {
+        val d = kotlin.math.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).coerceAtMost(1f)
+        return Math.toDegrees(2.0 * kotlin.math.acos(d.toDouble())).toFloat()
+    }
+    /** The head pose while only turning is known: used when it has followed the head in the last few seconds. */
+    private fun turningPose(): Pose? {
+        val s = session ?: return null
+        if (System.currentTimeMillis() - looseTurnedAt > 4000) return null
+        return try {
+            val state = ArDevice.getInstance(s).state.value
+            if (state.trackingState == TrackingState.STOPPED) null
+            else s.scene.perceptionSpace.transformPoseTo(state.devicePose, s.scene.activitySpace)
+        } catch (e: Throwable) { null }
+    }
+    /** How the screen was last placed, for the log and the stats. */
+    val anchorName: String get() = anchor
+
     /** Remember where the viewer is and which way they are looking; the screen is laid out relative to that. */
-    fun recenter() {
+    fun recenter(asked: Boolean = false) {
         val s = session ?: return
         domeYaw = 0f; domePitch = 0f
         var ok = false
-        val p = headPose()
+        val tracked = headPose()
+        val p = tracked ?: turningPose()
         if (p != null && p.forward.length > 0.5f) {
             val n = p.forward.toNormalized()
             val y = n.y.coerceIn(-0.94f, 0.94f)
             val flat = Vector3(n.x, 0f, n.z)
             val fl = if (flat.length > 0.05f) flat.toNormalized() else Vector3(forward.x, 0f, forward.z).toNormalized()
             val c = kotlin.math.sqrt(1f - y * y)
-            head = p.translation; forward = Vector3(fl.x * c, y, fl.z * c); ok = true; anchor = "head tracking"
+            head = p.translation; forward = Vector3(fl.x * c, y, fl.z * c); ok = true
+            anchor = if (tracked != null) "head tracking" else "head turning only"
+        }
+        if (!ok && asked) {
+            // Nothing from the head at all. While playing, the app window is the control bar placed from this same anchor, so it
+            // can't help; note where the spaces are for working out a better fallback.
+            try {
+                val o = s.scene.activitySpace.transformPoseTo(Pose.Identity, s.scene.perceptionSpace)
+                Log.i(TAG, "recenter with no head pose: activity origin in perception space ${o.translation} fwd ${o.forward}, window ${s.scene.mainPanelEntity.getPose()}")
+            } catch (t: Throwable) { }
         }
         if (!ok && !haveAnchor) {
             // No head pose: fall back to the app window and assume the viewer sits about a metre in front of it.
@@ -253,6 +315,7 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
             } catch (e: Throwable) { head = Vector3(0f, 0f, 1.3f); forward = Vector3(0f, 0f, -1f); anchor = "default" }
         }
         haveAnchor = true
+        Log.i(TAG, "recenter${if (asked) " (asked)" else ""}: placed by $anchor, looking %.2f,%.2f,%.2f".format(forward.x, forward.y, forward.z))
     }
 
     // Rotation whose back (-Z) points along the viewing direction, so the front (+Z) faces the viewer.
