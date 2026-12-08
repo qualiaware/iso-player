@@ -53,7 +53,23 @@ class DownloadService : Service() {
             .apply { if (size > 0) setProgress(1000, (got * 1000 / size).toInt().coerceIn(0, 1000), false) }.build()
     }
 
-    private fun run() {
+    /**
+     * The service keeps the app alive, but not the processor or Wi-Fi: with the glasses off and asleep both would doze and the
+     * download would stall. Held while there's something to fetch, let go as soon as the queue is empty or paused.
+     */
+    private fun <T> awake(f: () -> T): T {
+        val wake = try { getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "isoplayer:downloads").apply { setReferenceCounted(false); acquire() } } catch (e: Exception) { null }
+        @Suppress("DEPRECATION")
+        val wifi = try { (applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)).createWifiLock(
+            if (android.os.Build.VERSION.SDK_INT >= 29) android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF else android.net.wifi.WifiManager.WIFI_MODE_FULL, "isoplayer:downloads")
+            .apply { setReferenceCounted(false); acquire() } } catch (e: Exception) { null }
+        Log.i("isoplayer", "downloads: holding the processor ${if (wake != null) "awake" else "(couldn't)"} and Wi-Fi ${if (wifi != null) "on" else "(couldn't)"}")
+        try { return f() } finally { try { wifi?.release() } catch (e: Exception) { }; try { wake?.release() } catch (e: Exception) { } }
+    }
+
+    private fun run() = awake { runQueue() }
+
+    private fun runQueue() {
         try {
             if (!Plex.loaded) Plex.load(this, packageManager.getPackageInfo(packageName, 0).versionName ?: "0")
             if (Plex.titles.isEmpty()) Plex.loadTitles()

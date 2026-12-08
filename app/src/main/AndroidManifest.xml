@@ -9,6 +9,8 @@
     <!-- updates from the project's GitHub releases: Android still asks before each install -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- downloads for watching offline: a foreground service with a progress notification, so they carry on in the background -->
+    <!-- downloads keep the processor and Wi-Fi awake while the glasses are off -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
