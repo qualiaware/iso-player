@@ -58,6 +58,16 @@ object Downloads {
     var target by mutableStateOf(""); private set
     /** Quality for Plex downloads: 0 the original file, else a bitrate Plex converts to. */
     var kbps by mutableStateOf(0); private set
+    /** How finished downloads are listed: 0 recently added, 1 name, 2 size; [sortUp] smallest, A, or oldest first. */
+    var sort by mutableStateOf(0); private set
+    var sortUp by mutableStateOf(false); private set
+    fun chooseSort(k: Int, up: Boolean) { sort = k; sortUp = up; if (loaded) p.edit().putInt("sort", k).putBoolean("sortUp", up).apply() }
+    fun sorted(l: List<Dl>): List<Dl> {
+        val a = when (sort) { 1 -> l.sortedBy { it.name.lowercase() }; 2 -> l.sortedBy { it.size }; else -> l.sortedBy { it.at } }
+        // names read A first by default; dates and sizes newest and biggest first
+        val ascending = if (sort == 1) !sortUp else sortUp
+        return if (ascending) a else a.reversed()
+    }
     /** Offline mode: nothing is fetched until it's off. Kept, so the service knows after the app's been closed. */
     @Volatile var halted = false
         set(v) { field = v; if (loaded) p.edit().putBoolean("halted", v).apply() }
@@ -80,6 +90,7 @@ object Downloads {
         if (target.isNotEmpty() && places.none { it.id == target }) target = ""
         kbps = p.getInt("kbps", 0)
         halted = p.getBoolean("halted", false)
+        sort = p.getInt("sort", 0); sortUp = p.getBoolean("sortUp", false)
         up = mapOf("" to true) + places.associate { it.id to true }
     }
 
@@ -148,6 +159,27 @@ object Downloads {
         }
         start(ctx)
         return n
+    }
+
+    /** What's still to fetch, in the order it will be fetched (the oldest ask first, unless it's been moved). */
+    fun queue(): List<Dl> = list.filter { !it.done }.sortedBy { it.at }
+
+    /** Moves a download one place up or down the queue. Moved ahead of the one downloading now, it takes over: that one stops where it is and goes on after. */
+    fun move(ctx: Context, uri: String, up: Boolean) {
+        synchronized(lock) {
+            val q = queue(); val i = q.indexOfFirst { it.uri == uri }; val j = if (up) i - 1 else i + 1
+            if (i < 0 || j !in q.indices) return
+            val a = q[i]; val b = q[j]
+            list = list.map { when (it.uri) { a.uri -> it.copy(at = b.at); b.uri -> it.copy(at = a.at); else -> it } }
+            save()
+        }
+        start(ctx)
+    }
+
+    /** Something reachable is waiting ahead of this one in the queue, so it should make way. */
+    fun ahead(uri: String): Boolean {
+        val me = of(uri) ?: return false
+        return list.any { it.uri != uri && it.state == "queued" && it.at < me.at && isUp(it.place) }
     }
 
     fun pause(uri: String) = update(uri) { if (it.done) it else it.copy(state = "paused") }

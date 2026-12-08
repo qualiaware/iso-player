@@ -81,7 +81,8 @@ class DownloadService : Service() {
                 // a title that couldn't be reached is tried once per run; the next start of the app tries again
                 val d = Downloads.list.filter { (it.state == "queued" || it.state == "waiting") && it.uri !in tried }.minByOrNull { it.at } ?: break
                 tried.add(d.uri)
-                try { one(d) } catch (e: Exception) { Log.i("isoplayer", "download ${d.uri}: $e"); Downloads.update(d.uri) { it.copy(state = "waiting", err = "Stopped: ${e.message ?: e.javaClass.simpleName}") } }
+                // one left "queued" made way for one moved ahead of it: it goes on after
+                try { one(d); if (Downloads.of(d.uri)?.state == "queued") tried.remove(d.uri) } catch (e: Exception) { Log.i("isoplayer", "download ${d.uri}: $e"); Downloads.update(d.uri) { it.copy(state = "waiting", err = "Stopped: ${e.message ?: e.javaClass.simpleName}") } }
             }
         } catch (e: Throwable) { Log.i("isoplayer", "downloads: $e") }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -147,7 +148,7 @@ class DownloadService : Service() {
                         src.input.use { inp ->
                             val buf = ByteArray(1 shl 20); var got = src.from; var shown = 0L
                             while (true) {
-                                if (quit || Downloads.halted || Downloads.of(uri)?.state.let { it == "paused" || it == null }) {
+                                if (quit || Downloads.halted || Downloads.of(uri)?.state.let { it == "paused" || it == null } || Downloads.ahead(uri)) {
                                     if (Downloads.of(uri)?.state == "going") set { it.copy(got = got, state = "queued") }
                                     return
                                 }

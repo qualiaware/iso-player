@@ -948,22 +948,53 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         color = dim, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
                 }
             }
+            val q = Downloads.queue()
+            if (q.isNotEmpty()) item(key = "h:queue") {
+                Text("Up next · " + (if (q.size == 1) "1 title" else "${q.size} titles") + " · one at a time, top first",
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
+            }
+            items(q, key = { "q:" + it.uri }) { d ->
+                val i = q.indexOf(d)
+                DownloadRow(d, Downloads.isUp(d.place), places.firstOrNull { it.id == d.place }) {
+                    if (i > 0) IconBtn(Ic.sortUp, "Sooner", 30.dp) { Downloads.move(this@MainActivity, d.uri, true) }
+                    if (i < q.size - 1) IconBtn(Ic.sortDown, "Later", 30.dp) { Downloads.move(this@MainActivity, d.uri, false) }
+                }
+            }
+            if (l.any { it.done }) item(key = "sort") {
+                val k = Downloads.sort; val up = Downloads.sortUp
+                val order = when (k) { 1 -> if (up) "Z to A" else "A to Z"; 2 -> if (up) "Smallest first" else "Biggest first"; else -> if (up) "Oldest first" else "Newest first" }
+                Row(Modifier.padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Downloaded · sort", color = dim, fontSize = 13.sp, modifier = Modifier.padding(end = 4.dp))
+                    listOf("Recently added", "Name", "Size").forEachIndexed { i, n -> Pill(n, k == i) { Downloads.chooseSort(i, false) } }
+                    Spacer(Modifier.width(4.dp))
+                    IconBtn(if (up) Ic.sortUp else Ic.sortDown, order, 34.dp) { Downloads.chooseSort(k, !up) }
+                    Text(order, color = dim, fontSize = 13.sp)
+                }
+            }
             for (pl in places) {
-                val mine = l.filter { it.place == pl.id }
+                val mine = Downloads.sorted(l.filter { it.place == pl.id && it.done })
                 if (mine.isEmpty()) continue
                 val up = Downloads.isUp(pl.id)
                 item(key = "h:" + pl.id) {
                     Text(placeLabel(pl) + (if (!up) " · not connected" else "") + " · " + (if (mine.size == 1) "1 title" else "${mine.size} titles") + " · " + gb(Downloads.usedBytes(pl.id)),
                         fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = if (up) LocalContentColor.current else dim, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
                 }
-                items(mine, key = { "d:" + it.uri }) { d ->
+                items(mine, key = { "d:" + it.uri }) { d -> DownloadRow(d, up, pl) { } }
+            }
+        }
+    }
+
+    /** One download: its cover, name, how far along or where it's kept, and its buttons; [order] adds the queue arrows. */
+    @Composable
+    private fun DownloadRow(d: Downloads.Dl, up: Boolean, pl: Downloads.Place?, order: @Composable RowScope.() -> Unit) {
+                    val where = pl?.let { placeLabel(it) } ?: "its drive"
                     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp).alpha(if (up) 1f else 0.55f), verticalAlignment = Alignment.CenterVertically) {
                         Cover(d.uri, d.name, Modifier.width(112.dp).height(63.dp), lift = false)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(d.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(when {
-                                d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in ${placeLabel(pl)} to play it"
+                                d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in $where to play it"
                                 d.state == "paused" -> "Paused · ${gb(d.got)} of ${gb(d.size)}"
                                 d.state == "queued" -> "Waiting its turn" + if (d.size > 0) " · ${gb(d.size)}" else ""
                                 d.state == "going" -> (if (d.size > 0) "${(d.fraction * 100).toInt()}% · ${gb(d.got)} of ${gb(d.size)}" else gb(d.got)) + if (d.kbps > 0) " · Plex is converting" else ""
@@ -973,7 +1004,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 Box(Modifier.fillMaxHeight().fillMaxWidth(d.fraction.coerceAtLeast(0.01f)).background(PlexAmber))
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            order()
                             when {
                                 d.done -> {}
                                 d.state == "paused" || d.state == "failed" || d.state == "waiting" -> Pill(if (d.state == "paused") "Carry on" else "Try again") { Downloads.resume(this@MainActivity, d.uri) }
@@ -982,9 +1014,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                             Pill(if (d.done) "Remove" else "Cancel") { Downloads.remove(this@MainActivity, d.uri) }
                         }
                     }
-                }
-            }
-        }
     }
 
     /** One drive's room as a thin bar: downloads, everything else, and what's free. */
