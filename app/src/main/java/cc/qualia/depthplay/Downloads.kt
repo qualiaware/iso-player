@@ -58,6 +58,8 @@ object Downloads {
     var target by mutableStateOf(""); private set
     /** Quality for Plex downloads: 0 the original file, else a bitrate Plex converts to. */
     var kbps by mutableStateOf(0); private set
+    /** How fast the one downloading now is coming in, in bytes a second (smoothed); 0 when nothing is. */
+    var rate by mutableStateOf(0L)
     /** How finished downloads are listed: 0 recently added, 1 name, 2 size; [sortUp] smallest, A, or oldest first. */
     var sort by mutableStateOf(0); private set
     var sortUp by mutableStateOf(false); private set

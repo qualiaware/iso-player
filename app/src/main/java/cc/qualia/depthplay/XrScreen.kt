@@ -947,6 +947,18 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     private var drawerPanel: PanelEntity? = null
 
     /** Gives the settings drawer its own panel so it can be angled toward the viewer. False means it stays inside the bar's window. */
+    // ---- the system rounds the corners of the app's window (and won't be told otherwise), so the themes keep their corners clear
+    /** How far the system rounds the app window's corners, in dp; 0 until it can be read. */
+    fun windowCornerDp(): Float {
+        val p = try { session?.scene?.mainPanelEntity } catch (t: Throwable) { null } ?: return 0f
+        return try {
+            val px = p.sizeInPixels.width; if (px <= 0) return 0f
+            val dp = p.cornerRadius * px / p.size.width / activity.resources.displayMetrics.density
+            Log.i(TAG, "corners: the system rounds the window by %.4f m = %.1f dp".format(p.cornerRadius, dp))
+            dp
+        } catch (t: Throwable) { 0f }
+    }
+
     fun attachDrawer(view: View): Boolean {
         if (drawerPanel != null) return true
         val s = session ?: return false

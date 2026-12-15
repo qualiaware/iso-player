@@ -147,6 +147,7 @@ class DownloadService : Service() {
                     out.use {
                         src.input.use { inp ->
                             val buf = ByteArray(1 shl 20); var got = src.from; var shown = 0L
+                            var lastGot = got; var lastAt = System.currentTimeMillis()
                             while (true) {
                                 if (quit || Downloads.halted || Downloads.of(uri)?.state.let { it == "paused" || it == null } || Downloads.ahead(uri)) {
                                     if (Downloads.of(uri)?.state == "going") set { it.copy(got = got, state = "queued") }
@@ -157,6 +158,9 @@ class DownloadService : Service() {
                                 val now = System.currentTimeMillis()
                                 if (now - shown > 700) {
                                     shown = now; tries = 0
+                                    val inst = (got - lastGot) * 1000 / (now - lastAt).coerceAtLeast(1)
+                                    Downloads.rate = if (Downloads.rate == 0L) inst else (Downloads.rate * 7 + inst * 3) / 10
+                                    lastGot = got; lastAt = now
                                     val sz = if (converted) maxOf(size, got) else size
                                     Downloads.update(uri, keep = false) { it.copy(got = got, size = sz) }
                                     nm.notify(ID, note(start.name + " · " + (if (sz > 0) "${got * 100 / sz}%" else "%.1f GB".format(got / 1e9)), got, sz))
@@ -169,7 +173,7 @@ class DownloadService : Service() {
                     Log.i("isoplayer", "download $uri: $e")
                     if (++tries > 4) { set { it.copy(state = "waiting", err = if (!Downloads.isUp(start.place)) "$where isn't connected" else "Lost the connection; it carries on later") }; return }
                     Thread.sleep(4000L * tries); continue
-                } finally { src.close(); if (converted) Plex.stopTranscode(url?.getQueryParameter("session") ?: "") }
+                } finally { Downloads.rate = 0L; src.close(); if (converted) Plex.stopTranscode(url?.getQueryParameter("session") ?: "") }
                 if (converted || size <= 0) break
             }
             if (quit) return

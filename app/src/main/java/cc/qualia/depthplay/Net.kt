@@ -351,6 +351,13 @@ object Net {
 
     private const val BLOCK = 1 shl 20
 
+    /** A file's size on a share, from its folder's listing (opens nothing that stays open); -1 if it can't be read. */
+    fun sizeOf(uri: Uri): Long = try {
+        val (s, sh, p) = split(uri)
+        val name = p.substringAfterLast('/')
+        list(s, sh, p.substringBeforeLast('/', "")).firstOrNull { it.name == name }?.size ?: -1L
+    } catch (e: Exception) { -1L }
+
     fun remote(uri: Uri): Remote { val (s, sh, p) = split(uri); return Remote(s, sh, p) }
 
     private val fdThread by lazy { HandlerThread("smb-fd").apply { start() } }

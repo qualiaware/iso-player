@@ -150,8 +150,8 @@ fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean, hot: Boolean = false)
 
 /** How tall the seek track is drawn for a look; PILL and GLOW grow under the pointer. */
 fun seekHeight(k: Skin, active: Boolean): Dp = when (k.seek) {
-    SeekLook.PILL -> if (active) 14.dp else 5.dp
-    SeekLook.GLOW -> if (active) 9.dp else 4.dp
+    SeekLook.PILL -> if (active) 14.dp else 6.dp
+    SeekLook.GLOW -> if (active) 9.dp else 5.dp
     SeekLook.BLOCKS -> 20.dp; SeekLook.HATCH -> 16.dp; SeekLook.TICKS -> 14.dp; SeekLook.ASCII -> 24.dp
 }
 
@@ -194,7 +194,13 @@ private fun StatusText(k: Skin, status: String, color: Color = k.text) {
 }
 
 @Composable
-fun TitleBar(k: Skin, right: String, status: String = "") {
+fun TitleBar(k: Skin, right: String, status: String = "", corner: Dp = 0.dp) {
+    // the window's rounded corners would clip a strip that runs edge to edge: keep its ends inside the curve
+    Box(Modifier.fillMaxWidth().padding(horizontal = corner * 0.6f)) { TitleStrip(k, right, status) }
+}
+
+@Composable
+private fun TitleStrip(k: Skin, right: String, status: String) {
     when (k.titleBar) {
         1 -> Row(Modifier.fillMaxWidth().padding(3.dp).background(Brush.horizontalGradient(listOf(k.title ?: k.panel, Color(0xFF3A4468)))).padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Player" + if (right.isNotBlank()) " - $right" else "", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)

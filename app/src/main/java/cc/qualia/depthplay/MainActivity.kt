@@ -328,6 +328,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private var fileStart = 0L
     // the last perf sample (time, share bytes, share wait, frames shown, frames dropped) and what it worked out for the network
     private var perf = LongArray(7); private var netLine = ""
+    /** The playing file's size in bytes: 0 not known yet, -1 can't be known (Plex converting it as it plays). */
+    private var fileBytes by mutableStateOf(0L)
     private var srcRemote = false; private var playingCopy = false    // the file comes over the network; it's a downloaded copy
     private var cpuMs = 0L; private var loadLine = ""
     private var langDone = false
@@ -819,6 +821,46 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         }
     }
 
+    /** "35.2 MB/s" (and Mbit/s, the way internet speeds are quoted) */
+    private fun speed(bytesPerSec: Long) = "%.1f MB/s (%d Mbit/s)".format(bytesPerSec / 1e6, (bytesPerSec * 8 / 1_000_000))
+    private fun timeLeft(sec: Long) = when { sec < 60 -> "under a minute left"; sec < 3600 -> "${sec / 60} min left"; else -> "${sec / 3600} h ${sec % 3600 / 60} min left" }
+
+    /** How far the system rounds the window's corners (read from the window once the 3D space is up). */
+    private var winCorner by mutableStateOf(0.dp)
+    private var speedLine by mutableStateOf("")
+    private var speedNote by mutableStateOf("")
+    private var speedRunning by mutableStateOf(false)
+
+    /** Settings → Network: test the internet's speed, and say what that's enough to stream. */
+    @Composable
+    private fun SpeedTestRow() {
+        Text("Internet speed", fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
+        Text("How fast the internet comes down to the headset: what Plex away from home gets, and how quickly downloads from outside your network go. " +
+            "Shares and a Plex server at home don't use the internet and are usually faster. Reads throwaway data from Cloudflare's speed test for about ten seconds.",
+            color = dim, fontSize = 13.sp)
+        Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Pill(if (speedRunning) "Testing…" else if (speedLine.isEmpty()) "Test speed" else "Test again") { if (!speedRunning) runSpeedTest() }
+            if (speedLine.isNotEmpty()) Text(speedLine, fontSize = 14.sp)
+        }
+        if (speedNote.isNotEmpty()) Text(speedNote, color = dim, fontSize = 13.sp)
+    }
+
+    private fun runSpeedTest() {
+        speedRunning = true; speedLine = "starting…"; speedNote = ""
+        lifecycleScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                try { SpeedTest.run { m -> lifecycleScope.launch { if (speedRunning) speedLine = "%.0f Mbit/s so far".format(m) } } } catch (e: Exception) { null }
+            }
+            speedRunning = false
+            if (r == null || r.mbps < 0.1) { speedLine = "Couldn't reach the speed test"; speedNote = if (offlineNow) "Offline mode is on, or there's no network." else "Is the headset online?"; return@launch }
+            speedLine = "%.0f Mbit/s down (%.1f MB/s)".format(r.mbps, r.mbps / 8) + if (r.pingMs >= 0) " · ${r.pingMs} ms ping" else ""
+            speedNote = "Enough for " + SpeedTest.enoughFor(r.mbps) + "."
+        }
+    }
+
+    /** "33.4 GB" or "812 MB", and the exact bytes for the curious */
+    private fun sizeText(b: Long) = gb(b) + " (%,d bytes)".format(b)
+
     private fun gb(b: Long) = if (b >= 1e9) "%.1f GB".format(b / 1e9) else "%d MB".format(b / 1_000_000)
 
     /** "3 on the headset, 41.2 GB · 1 downloading" */
@@ -988,7 +1030,11 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun DownloadRow(d: Downloads.Dl, up: Boolean, pl: Downloads.Place?, order: @Composable RowScope.() -> Unit) {
                     val where = pl?.let { placeLabel(it) } ?: "its drive"
+                    // a finished one that's reachable plays from here: pinch its picture or name, or Play
+                    val canPlay = d.done && up
+                    val playIt = { playItem(Item(d.uri, d.file.ifBlank { d.name }, recents.firstOrNull { it.uri == d.uri }, title = d.name)) }
                     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp).alpha(if (up) 1f else 0.55f), verticalAlignment = Alignment.CenterVertically) {
+                      Row(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable(enabled = canPlay) { playIt() }, verticalAlignment = Alignment.CenterVertically) {
                         Cover(d.uri, d.name, Modifier.width(112.dp).height(63.dp), lift = false)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
@@ -997,17 +1043,20 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                                 d.done -> gb(d.size) + (if (d.fromShare) " · from a share" else if (d.kbps > 0) " · converted" else "") + (if (d.subs.isNotEmpty()) " · subtitles" else "") + if (up) "" else " · plug in $where to play it"
                                 d.state == "paused" -> "Paused · ${gb(d.got)} of ${gb(d.size)}"
                                 d.state == "queued" -> "Waiting its turn" + if (d.size > 0) " · ${gb(d.size)}" else ""
-                                d.state == "going" -> (if (d.size > 0) "${(d.fraction * 100).toInt()}% · ${gb(d.got)} of ${gb(d.size)}" else gb(d.got)) + if (d.kbps > 0) " · Plex is converting" else ""
+                                d.state == "going" -> (if (d.size > 0) "${(d.fraction * 100).toInt()}% · ${gb(d.got)} of ${gb(d.size)}" else gb(d.got)) +
+                                    Downloads.rate.takeIf { it > 0 }?.let { r -> " · " + speed(r) + (if (d.size > d.got && d.kbps == 0) " · " + timeLeft((d.size - d.got) / r.coerceAtLeast(1)) else "") }.orEmpty() +
+                                    if (d.kbps > 0) " · Plex is converting" else ""
                                 else -> d.err.ifBlank { "Stopped" } + " · ${gb(d.got)} of ${gb(d.size)}"
                             }, color = if (d.state == "failed") Color(0xFFFF8A80) else dim, fontSize = 13.sp)
                             if (!d.done) Box(Modifier.padding(top = 5.dp).fillMaxWidth(0.9f).height(3.dp).clip(RoundedCornerShape(2.dp)).background(LocalContentColor.current.copy(alpha = 0.12f))) {
                                 Box(Modifier.fillMaxHeight().fillMaxWidth(d.fraction.coerceAtLeast(0.01f)).background(PlexAmber))
                             }
                         }
+                      }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             order()
                             when {
-                                d.done -> {}
+                                d.done -> if (canPlay) Pill("Play") { playIt() }
                                 d.state == "paused" || d.state == "failed" || d.state == "waiting" -> Pill(if (d.state == "paused") "Carry on" else "Try again") { Downloads.resume(this@MainActivity, d.uri) }
                                 else -> Pill("Pause") { Downloads.pause(d.uri) }
                             }
@@ -1847,6 +1896,19 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
         }.build()
         exo = p; discUri = uri; fileName = name; discName = name
+        fileBytes = 0L
+        val sizeSrc = src
+        lifecycleScope.launch {
+            val b = withContext(Dispatchers.IO) {
+                when {
+                    converting -> -1L
+                    Plex.isPlex(uri) && sizeSrc.scheme != "content" && sizeSrc.scheme != "file" -> Plex.titleOf(uri.toString())?.size?.takeIf { it > 0 } ?: -1L
+                    Net.isNet(sizeSrc) -> Net.sizeOf(sizeSrc)
+                    else -> Downloads.lengthOf(this@MainActivity, sizeSrc)
+                }
+            }
+            if (exo === p) fileBytes = b
+        }
         fileAspect = 0; vidW = 0; vidH = 0; vidMv = false; fileAudio = emptyList(); screenReady = false
         vidFmt = null; audFmt = null; vidDecoder = ""; audDecoder = ""; vidDv5 = false; vidFold = false; vidPeak = 1000f; picProblem = null; DvTap.reset(false); langDone = false; pendingSeek = null; resumeTarget = null; wasSeekable = false; fileStart = System.currentTimeMillis(); perf = LongArray(7); netLine = ""
         fileKey = KeyOpts.load(store.map("keyOpts")[uri.toString()]); picking = false; xr.onPickTap = null
@@ -2254,6 +2316,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 privateView -> privateView = false
             }
         }
+        // the system rounds the window's corners: the themes' borders follow that curve and their title bars keep clear of it
+        LaunchedEffect(Unit) { var n = 0; while (winCorner == 0.dp && n++ < 40) { delay(500); winCorner = xr.windowCornerDp().dp } }
         if (t != null) {
             LaunchedEffect(t) {
                 var tick = 0
@@ -2302,10 +2366,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val plain = menuSkin === Skins[0]
             val away = privateView && page == "library" && disc == null
             val k = if (away) menuSkin.copy(panel = lerp(if (plain) Ink else menuSkin.panel, Color(0xFF34103A), 0.5f)) else if (plain) menuSkin.copy(panel = Ink) else menuSkin
-            Box(Modifier.fillMaxSize().skinPanel(if (plain) k.copy(border = Color.Transparent) else k, if (plain) 28.dp else k.radius)) {
+            Box(Modifier.fillMaxSize().skinPanel(if (plain) k.copy(border = Color.Transparent) else k, maxOf(if (plain) 28.dp else k.radius, winCorner))) {
                 CompositionLocalProvider(LocalContentColor provides k.fg) {
                     Column {
-                        TitleBar(k, "")
+                        TitleBar(k, "", corner = winCorner)
                         ProvideTextStyle(androidx.compose.ui.text.TextStyle(fontFamily = k.font)) {
                             Box(Modifier.weight(1f)) { if (page == "settings") SettingsPage() else if (page == "plex") PlexSettingsPage() else if (page == "downloads") DownloadsPage() else if (page == "network") NetworkPage() else if (disc != null) DiscPage(disc!!) else Library() }
                             loginFor?.let { LoginForm(it) }
@@ -4334,6 +4398,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             }
             if (netServers.isNotEmpty()) Text("Computers: " + netServers.values.joinToString(", ") { it.label } + ". Manage them on the network page.", color = dim, fontSize = 13.sp)
             Row(Modifier.padding(vertical = 6.dp)) { Pill("Open the network page") { page = "network" } }
+            SpeedTestRow()
             if (hidden.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("${hidden.size} removed from the library", Modifier.weight(1f))
                 Pill("Put them back") { hidden = emptySet(); store.putSet("hidden", hidden) }
@@ -4472,10 +4537,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val frac = (positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
         @Composable fun Time(ms: Long) = Text(fmtTime(ms), fontSize = 14.sp * k.fontScale, color = if (k.well) k.fill else k.text, fontFamily = k.font)
         @Composable fun Skip(text: String, by: Long) = Text(if (k.words) "[$text]" else text, Modifier.clickable { seekTo(positionMs + by) }.padding(horizontal = 8.dp, vertical = 10.dp), color = k.fg, fontFamily = k.font, fontSize = if (k.words) 22.sp else 15.sp * k.fontScale)
-        Box(Modifier.fillMaxSize().skinPanel(k, if (console) 36.dp else k.radius)) {
+        Box(Modifier.fillMaxSize().skinPanel(k, maxOf(if (console) 36.dp else k.radius, winCorner))) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
                 Column {
-                    TitleBar(k, fileName.ifBlank { discName }, statusLine(t))
+                    TitleBar(k, fileName.ifBlank { discName }, statusLine(t), corner = winCorner)
                     if (k.topSeek) SeekBar(frac, t, Modifier.fillMaxWidth().height(22.dp), k) { seekTo((it * t.durationMs).toLong()) }
                     Column(Modifier.weight(1f).padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.SpaceEvenly) {
                         if (!k.topSeek) Row(if (k.well) Modifier.skinWell(k).padding(horizontal = 12.dp, vertical = 2.dp) else Modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -4532,13 +4597,17 @@ class MainActivity : ComponentActivity(), ScreenEvents {
      * Seek bar that stays thin until the pointer is over it, then thickens and shows the time under the pointer,
      * so it is obvious where a pinch would land before you commit to it.
      */
+    private val SEEK_GRAB = 64.dp
     @Composable
     private fun SeekBar(frac: Float, t: Title, modifier: Modifier, k: Skin, onSeek: (Float) -> Unit) {
         var hover by remember { mutableStateOf<Float?>(null) }
         var drag by remember { mutableStateOf<Float?>(null) }
         val active = hover != null || drag != null
         val thick by androidx.compose.animation.core.animateDpAsState(seekHeight(k, active), label = "seek")
-        BoxWithConstraints(modifier.height(44.dp).pointerInput(Unit) {
+        // The bar keeps its place in the layout, but the zone that catches the pointer is taller than the bar and spills past it
+        // above and below, so an unsteady hand still lands on it. Controls drawn after it (the buttons) still win where they meet.
+        BoxWithConstraints(modifier.height(44.dp), contentAlignment = Alignment.CenterStart) {
+            Box(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB).pointerInput(Unit) {
             awaitPointerEventScope {
                 while (true) {
                     val e = awaitPointerEvent()
@@ -4551,7 +4620,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     }
                 }
             }
-        }, contentAlignment = Alignment.CenterStart) {
+            })
             val shown = drag ?: frac
             if (k.seek == SeekLook.ASCII) {
                 val n = ((maxWidth - 60.dp) / 9.dp).toInt().coerceIn(8, 160); val f = (shown * n).toInt().coerceIn(0, n)
@@ -4560,6 +4629,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (active) t.chaptersMs.drop(1).forEach { c ->
                 Box(Modifier.offset(x = maxWidth * (c.toFloat() / t.durationMs.coerceAtLeast(1))).width(2.dp).height(thick).background(Color(0x66FFFFFF)))
             }
+            // where you are now: a small knob while the pointer is near, so there's something to aim at
+            if (active && k.seek != SeekLook.ASCII) Box(Modifier.offset(x = maxWidth * shown - 7.dp).size(14.dp).background(Color.White, CircleShape).border(2.dp, k.fill, CircleShape))
             (drag ?: hover)?.let { p ->
                 Box(Modifier.offset(x = maxWidth * p - 1.dp).width(3.dp).height(26.dp).background(Color.White))
                 Text(fmtTime((p * t.durationMs).toLong()), Modifier.offset(x = (maxWidth * p - 30.dp).coerceIn(0.dp, maxWidth - 64.dp), y = (-20).dp), fontSize = 12.sp, color = Color.White)
@@ -4639,7 +4710,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Drawer() {
         val s = settings
         val k = playerSkin
-        Box(Modifier.fillMaxSize().skinPanel(k, if (k === Skins[0]) 26.dp else k.radius)) {
+        Box(Modifier.fillMaxSize().skinPanel(k, maxOf(if (k === Skins[0]) 26.dp else k.radius, winCorner))) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (s.showStats) StatsBlock()
@@ -4676,7 +4747,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                         fileLayout = when (i) { 1 -> 7; 2 -> 8; else -> when (res) { 7 -> 2; 8 -> 4; else -> if (fileLayout in 7..8) 0 else fileLayout } }
                         saveFileOpts(); applyFileLayout()
                     }
-                    if (fileInfo.isNotBlank()) Text(fileInfo, fontSize = 12.sp, color = dim)
+                    if (fileInfo.isNotBlank() || fileBytes > 0) Text(listOf(fileInfo, if (fileBytes > 0) gb(fileBytes) else "").filter { it.isNotBlank() }.joinToString(" · "), fontSize = 12.sp, color = dim)
                     if (res == 9) {
                         PickRow("Glasses", listOf("Red / cyan", "Green / magenta", "Amber / blue")[s.anaType.coerceIn(0, 2)], listOf("Red / cyan", "Green / magenta", "Amber / blue"), s.anaType) { applySettings(s.copy(anaType = it)); pushAna() }
                         PickRow("Colour", listOf("Colour", "Line up", "Black and white", "Auto (experimental)")[s.anaMode.coerceIn(0, 3)], listOf("Colour", "Line up", "Black and white", "Auto (experimental)"), s.anaMode) { applySettings(s.copy(anaMode = it)); pushAna() }
@@ -5022,6 +5093,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun fileStats(): List<Pair<String, String>> {
         val f = vidFmt
         val rows = ArrayList<Pair<String, String>>()
+        if (fileBytes != 0L) rows.add("Size" to (if (fileBytes > 0) sizeText(fileBytes) else "not known · Plex is converting it as it plays"))
         if (f == null) rows.add("File" to "no video track yet") else {
             val kind = hdrKind(f)
             rows.add("File" to listOfNotNull("${f.width}×${f.height}", f.frameRate.takeIf { it > 1f }?.let { "%.3f fps".format(it).trimEnd('0').trimEnd('.') }, codecName(f), (f.bitrate.takeIf { it > 0 } ?: f.averageBitrate.takeIf { it > 0 })?.let { "%.1f Mb/s".format(it / 1e6) }).joinToString(" · "))
