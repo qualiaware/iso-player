@@ -1073,11 +1073,15 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try { val p = session?.scene?.mainPanelEntity ?: return; Log.i(TAG, "window: $what at ${p.getPose(Space.REAL_WORLD).translation} (wanted ${homePose?.translation})") } catch (t: Throwable) { }
     }
 
-    /** Puts the app window back where it was in the room. Called again a few times after the switch back to Home Space, which moves it. */
+    /**
+     * Puts the app window back where it was in the room. Called again a few times after the switch back to Home Space, which moves it.
+     * On the Aura (Android XR, 2026-12) this does nothing: in Home Space the window's pose reads as the origin and the system
+     * places the window in front of the viewer itself, so there's no remembered spot to go back to.
+     */
     fun reHome() {
         val s = session ?: return
         val hp = homePose ?: return
-        try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD); logWindow("put back") } catch (t: Throwable) { }
+        try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD) } catch (t: Throwable) { }
     }
 
     /** Shows the app window again once Home Space has put it in its place: a short fade, not a jump. */

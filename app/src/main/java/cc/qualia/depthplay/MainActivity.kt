@@ -2172,7 +2172,6 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         lifecycleScope.launch {
             for (t in listOf(150L, 250L, 400L, 700L)) { delay(t); if (playingTitle == null) xr.reHome() }
             if (playingTitle == null) xr.revealWindow()
-            for (t in listOf(1000L, 2000L, 4000L)) { delay(t); if (playingTitle == null) xr.logWindow("${t} ms after showing") }
         }
         playingTitle = null; isPlaying = false; locked = false
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
