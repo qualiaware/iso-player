@@ -4655,16 +4655,26 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 val fillC = k.fill; val py = pointerY
                 androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB).offset(y = (GRAB_DOWN - GRAB_UP) / 2)) {
                     val cx = size.width * lastAim; val cy = GRAB_UP.toPx()
-                    val base = thick.toPx() / 2f; val swell = 5.dp.toPx() * (0.3f + 0.7f * closeness) * on; val sigma = 16.dp.toPx()
-                    val path = androidx.compose.ui.graphics.Path()
+                    val base = thick.toPx() / 2f; val swell = 11.dp.toPx() * (0.35f + 0.65f * closeness) * on; val sigma = 18.dp.toPx()
                     val x0 = (cx - sigma * 3f).coerceAtLeast(0f); val x1 = (cx + sigma * 3f).coerceAtMost(size.width)
-                    fun half(x: Float): Float { val d = (x - cx) / sigma; return base + swell * kotlin.math.exp(-d * d) }
-                    var x = x0; path.moveTo(x0, cy - base)
-                    while (x <= x1) { path.lineTo(x, cy - half(x)); x += 2f }
-                    x = x1; while (x >= x0) { path.lineTo(x, cy + half(x)); x -= 2f }
-                    path.close()
-                    drawPath(path, fillC.copy(alpha = (0.10f + 0.15f * closeness) * on))
-                    drawPath(path, Color.White.copy(alpha = (0.35f + 0.5f * closeness) * on), style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                    fun bump(x: Float): Float { val d = (x - cx) / sigma; return kotlin.math.exp(-d * d) }
+                    fun half(x: Float): Float = base + swell * bump(x)
+                    // Only the two curves, one off each edge of the bar: a faint fill between the bar's edge and the curve, and the
+                    // curve's line itself fading to nothing where it meets the bar, so nothing is drawn across the bar.
+                    for (side in listOf(-1f, 1f)) {
+                        val fill = androidx.compose.ui.graphics.Path()
+                        fill.moveTo(x0, cy + side * base)
+                        var x = x0; while (x <= x1) { fill.lineTo(x, cy + side * half(x)); x += 2f }
+                        fill.lineTo(x1, cy + side * base); fill.close()
+                        drawPath(fill, Color.White.copy(alpha = (0.10f + 0.18f * closeness) * on))
+                        x = x0
+                        while (x < x1) {
+                            val nx = x + 2f; val g = bump(x + 1f)
+                            if (g > 0.04f) drawLine(Color.White.copy(alpha = (0.45f + 0.5f * closeness) * on * g), androidx.compose.ui.geometry.Offset(x, cy + side * half(x)),
+                                androidx.compose.ui.geometry.Offset(nx, cy + side * half(nx)), 1.6.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                            x = nx
+                        }
+                    }
                     // the tether: from the pointer to the edge of the bulge, fading as the pointer reaches the line
                     val pyPx = size.height * py; val edge = if (pyPx < cy) cy - half(cx) else cy + half(cx)
                     val tether = (1f - closeness) * on
