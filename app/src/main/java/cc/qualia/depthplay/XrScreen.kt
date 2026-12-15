@@ -1066,14 +1066,18 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
     /** Notes where the app window is in the room, just before a movie borrows it as the control bar. */
     fun rememberHome() {
         val s = session ?: return
-        try { val p = s.scene.mainPanelEntity; homePose = p.getPose(Space.REAL_WORLD); homeScale = p.getScale().takeIf { it > 0.01f } ?: 1f } catch (t: Throwable) { }
+        try { val p = s.scene.mainPanelEntity; homePose = p.getPose(Space.REAL_WORLD); homeScale = p.getScale().takeIf { it > 0.01f } ?: 1f; Log.i(TAG, "window: remembered ${homePose?.translation} in the room") } catch (t: Throwable) { }
+    }
+    /** Where the app window is in the room now, for the log. */
+    fun logWindow(what: String) {
+        try { val p = session?.scene?.mainPanelEntity ?: return; Log.i(TAG, "window: $what at ${p.getPose(Space.REAL_WORLD).translation} (wanted ${homePose?.translation})") } catch (t: Throwable) { }
     }
 
     /** Puts the app window back where it was in the room. Called again a few times after the switch back to Home Space, which moves it. */
     fun reHome() {
         val s = session ?: return
         val hp = homePose ?: return
-        try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD) } catch (t: Throwable) { }
+        try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD); logWindow("put back") } catch (t: Throwable) { }
     }
 
     /** Shows the app window again once Home Space has put it in its place: a short fade, not a jump. */

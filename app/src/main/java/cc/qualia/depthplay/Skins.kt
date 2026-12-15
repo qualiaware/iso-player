@@ -150,9 +150,10 @@ fun Modifier.skinFace(k: Skin, role: Int, circle: Boolean, hot: Boolean = false)
 
 /** How tall the seek track is drawn for a look; PILL and GLOW grow under the pointer. */
 fun seekHeight(k: Skin, active: Boolean): Dp = when (k.seek) {
+    // every look thickens under the pointer, so it's plain the bar is ready to take a pinch
     SeekLook.PILL -> if (active) 14.dp else 6.dp
-    SeekLook.GLOW -> if (active) 9.dp else 5.dp
-    SeekLook.BLOCKS -> 20.dp; SeekLook.HATCH -> 16.dp; SeekLook.TICKS -> 14.dp; SeekLook.ASCII -> 24.dp
+    SeekLook.GLOW -> if (active) 11.dp else 5.dp
+    SeekLook.BLOCKS -> if (active) 26.dp else 20.dp; SeekLook.HATCH -> if (active) 24.dp else 16.dp; SeekLook.TICKS -> if (active) 22.dp else 14.dp; SeekLook.ASCII -> 24.dp
 }
 
 fun DrawScope.drawSeek(k: Skin, shown: Float) {

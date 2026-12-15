@@ -2172,6 +2172,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         lifecycleScope.launch {
             for (t in listOf(150L, 250L, 400L, 700L)) { delay(t); if (playingTitle == null) xr.reHome() }
             if (playingTitle == null) xr.revealWindow()
+            for (t in listOf(1000L, 2000L, 4000L)) { delay(t); if (playingTitle == null) xr.logWindow("${t} ms after showing") }
         }
         playingTitle = null; isPlaying = false; locked = false
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
@@ -4632,12 +4633,26 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             if (active) t.chaptersMs.drop(1).forEach { c ->
                 Box(Modifier.offset(x = maxWidth * (c.toFloat() / t.durationMs.coerceAtLeast(1))).width(2.dp).height(thick).background(Color(0x66FFFFFF)))
             }
-            // where you are now: a small knob while the pointer is near, so there's something to aim at
-            if (active && k.seek != SeekLook.ASCII) Box(Modifier.offset(x = maxWidth * shown - 7.dp).size(14.dp).background(Color.White, CircleShape).border(2.dp, k.fill, CircleShape))
-            (drag ?: hover)?.let { p ->
-                Box(Modifier.offset(x = maxWidth * p - 1.dp).width(3.dp).height(26.dp).background(Color.White))
-                Text(fmtTime((p * t.durationMs).toLong()), Modifier.offset(x = (maxWidth * p - 30.dp).coerceIn(0.dp, maxWidth - 64.dp), y = (-20).dp), fontSize = 12.sp, color = Color.White)
+            // Under the pointer: the stretch you'd jump over lights up, a ring sits where a pinch would land with the time in a
+            // bubble over it, and the knob for where you are now swells. All of it eases in and out, so it feels alive to aim at.
+            val on by androidx.compose.animation.core.animateFloatAsState(if (active) 1f else 0f, label = "seekOn")
+            val aim = drag ?: hover
+            val aimKept = remember { floatArrayOf(0f) }        // where the pointer last was, so the bubble can fade out in place
+            if (aim != null) aimKept[0] = aim
+            val lastAim = aimKept[0]
+            if (on > 0.01f && k.seek != SeekLook.ASCII) {
+                val a = minOf(shown, lastAim); val b = maxOf(shown, lastAim)
+                Box(Modifier.offset(x = maxWidth * a).width(maxWidth * (b - a)).height(thick).alpha(on * 0.45f).background(k.fill, RoundedCornerShape(thick / 2)))
+                val knob = 12.dp + 6.dp * on
+                Box(Modifier.offset(x = maxWidth * shown - knob / 2).size(knob).alpha(on).background(Color.White, CircleShape).border(2.dp, k.fill, CircleShape))
+                val ring = 26.dp
+                Box(Modifier.offset(x = maxWidth * lastAim - ring / 2).size(ring).alpha(on).border(2.5.dp, Color.White, CircleShape).background(Color.White.copy(alpha = 0.18f), CircleShape))
             }
+            if (on > 0.01f) Text(fmtTime((lastAim * t.durationMs).toLong()),
+                Modifier.offset(x = (maxWidth * lastAim - 32.dp).coerceIn(0.dp, maxWidth - 64.dp), y = -(thick / 2 + 22.dp)).alpha(on)
+                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(8.dp)).border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
         }
     }
 
