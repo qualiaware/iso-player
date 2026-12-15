@@ -4600,7 +4600,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
      * Seek bar that stays thin until the pointer is over it, then thickens and shows the time under the pointer,
      * so it is obvious where a pinch would land before you commit to it.
      */
-    private val SEEK_GRAB = 64.dp
+    // the zone that catches the pointer reaches well above the line (where a hand comes down from) and a little below it
+    private val GRAB_UP = 52.dp
+    private val GRAB_DOWN = 22.dp
+    private val SEEK_GRAB = GRAB_UP + GRAB_DOWN
     @Composable
     private fun SeekBar(frac: Float, t: Title, modifier: Modifier, k: Skin, onSeek: (Float) -> Unit) {
         var hover by remember { mutableStateOf<Float?>(null) }
@@ -4613,13 +4616,14 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         // The bar keeps its place in the layout, but the zone that catches the pointer is taller than the bar and spills past it
         // above and below, so an unsteady hand still lands on it. Controls drawn after it (the buttons) still win where they meet.
         BoxWithConstraints(modifier.height(44.dp), contentAlignment = Alignment.CenterStart) {
-            Box(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB).pointerInput(Unit) {
+            Box(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB).offset(y = (GRAB_DOWN - GRAB_UP) / 2).pointerInput(Unit) {
             awaitPointerEventScope {
                 while (true) {
                     val e = awaitPointerEvent()
                     val x = (e.changes.first().position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val yr = (e.changes.first().position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    pointerY = yr; near = if (drag != null) 1f else (1f - kotlin.math.abs(yr - 0.5f) * 2f).coerceIn(0f, 1f)
+                    val line = GRAB_UP / SEEK_GRAB             // where the bar's line is, as a share of the zone's height
+                    pointerY = yr; near = if (drag != null) 1f else (if (yr < line) yr / line else (1f - yr) / (1f - line)).coerceIn(0f, 1f)
                     when (e.type) {
                         PointerEventType.Enter, PointerEventType.Move -> { hover = x; if (drag != null) drag = x }
                         PointerEventType.Exit -> { hover = null }
@@ -4646,14 +4650,12 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val lastAim = aimKept[0]
             val closeness by androidx.compose.animation.core.animateFloatAsState(if (active) near else 0f, androidx.compose.animation.core.tween(90), label = "near")
             if (on > 0.01f && k.seek != SeekLook.ASCII) {
-                val a = minOf(shown, lastAim); val b = maxOf(shown, lastAim)
-                Box(Modifier.offset(x = maxWidth * a).width(maxWidth * (b - a)).height(thick).alpha(on * 0.45f).background(k.fill, RoundedCornerShape(thick / 2)))
                 // The bar reaching for the pointer: a soft bulge around it that swells the nearer the pointer comes to the line, and
                 // a dotted tether out to where the pointer really is, strongest at the edge of the grab zone ("I can see you out here").
                 val fillC = k.fill; val py = pointerY
-                androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB)) {
-                    val cx = size.width * lastAim; val cy = size.height / 2f
-                    val base = thick.toPx() / 2f; val swell = 10.dp.toPx() * (0.25f + 0.75f * closeness) * on; val sigma = 26.dp.toPx()
+                androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB).offset(y = (GRAB_DOWN - GRAB_UP) / 2)) {
+                    val cx = size.width * lastAim; val cy = GRAB_UP.toPx()
+                    val base = thick.toPx() / 2f; val swell = 5.dp.toPx() * (0.3f + 0.7f * closeness) * on; val sigma = 16.dp.toPx()
                     val path = androidx.compose.ui.graphics.Path()
                     val x0 = (cx - sigma * 3f).coerceAtLeast(0f); val x1 = (cx + sigma * 3f).coerceAtMost(size.width)
                     fun half(x: Float): Float { val d = (x - cx) / sigma; return base + swell * kotlin.math.exp(-d * d) }
@@ -4661,8 +4663,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                     while (x <= x1) { path.lineTo(x, cy - half(x)); x += 2f }
                     x = x1; while (x >= x0) { path.lineTo(x, cy + half(x)); x -= 2f }
                     path.close()
-                    drawPath(path, fillC.copy(alpha = (0.30f + 0.35f * closeness) * on))
-                    drawPath(path, Color.White.copy(alpha = (0.25f + 0.5f * closeness) * on), style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
+                    drawPath(path, fillC.copy(alpha = (0.10f + 0.15f * closeness) * on))
+                    drawPath(path, Color.White.copy(alpha = (0.35f + 0.5f * closeness) * on), style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
                     // the tether: from the pointer to the edge of the bulge, fading as the pointer reaches the line
                     val pyPx = size.height * py; val edge = if (pyPx < cy) cy - half(cx) else cy + half(cx)
                     val tether = (1f - closeness) * on
