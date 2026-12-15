@@ -195,14 +195,11 @@ private fun StatusText(k: Skin, status: String, color: Color = k.text) {
 
 @Composable
 fun TitleBar(k: Skin, right: String, status: String = "", corner: Dp = 0.dp) {
-    // the window's rounded corners would clip a strip that runs edge to edge: keep its ends inside the curve
-    Box(Modifier.fillMaxWidth().padding(horizontal = corner * 0.6f)) { TitleStrip(k, right, status) }
-}
-
-@Composable
-private fun TitleStrip(k: Skin, right: String, status: String) {
+    // The strip runs the full width and the panel is clipped to the window's rounded corners, so its stripes and colour meet the
+    // curved edge. What sits on it (the close box, the words, the buttons) moves in far enough to clear the curve.
+    val inset = corner * 0.55f
     when (k.titleBar) {
-        1 -> Row(Modifier.fillMaxWidth().padding(3.dp).background(Brush.horizontalGradient(listOf(k.title ?: k.panel, Color(0xFF3A4468)))).padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        1 -> Row(Modifier.fillMaxWidth().padding(3.dp).background(Brush.horizontalGradient(listOf(k.title ?: k.panel, Color(0xFF3A4468)))).padding(horizontal = maxOf(8.dp, inset), vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Player" + if (right.isNotBlank()) " - $right" else "", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
             StatusText(k, status, Color.White); if (status.isNotBlank()) Spacer(Modifier.width(8.dp))
             listOf("_", "□", "×").forEach { s ->
@@ -210,14 +207,18 @@ private fun TitleStrip(k: Skin, right: String, status: String) {
             }
         }
         2 -> Box(Modifier.fillMaxWidth().height(24.dp).drawBehind {
-            var y = 5.dp.toPx(); while (y < size.height - 4.dp.toPx()) { drawLine(k.fg, Offset(6.dp.toPx(), y), Offset(size.width - 6.dp.toPx(), y), 1.dp.toPx()); y += 3.dp.toPx() }
+            val ends = if (corner > 0.dp) 0f else 6.dp.toPx()
+            var y = 5.dp.toPx(); while (y < size.height - 4.dp.toPx()) { drawLine(k.fg, Offset(ends, y), Offset(size.width - ends, y), 1.dp.toPx()); y += 3.dp.toPx() }
             drawLine(k.fg, Offset(0f, size.height), Offset(size.width, size.height), 1.5.dp.toPx())
         }) {
-            Box(Modifier.align(Alignment.CenterStart).padding(start = 14.dp).size(13.dp).background(k.panel).drawBehind { drawRect(k.fg, style = Stroke(1.5.dp.toPx())) })
-            if (status.isNotBlank()) Box(Modifier.align(Alignment.CenterEnd).padding(end = 10.dp).background(k.panel).padding(horizontal = 8.dp)) { StatusText(k, status, k.fg) }
+            // the close box sits on the stripes with a little panel colour around it, as on the old Mac
+            Box(Modifier.align(Alignment.CenterStart).padding(start = maxOf(14.dp, inset + 4.dp)).background(k.panel).padding(horizontal = 3.dp)) {
+                Box(Modifier.size(13.dp).background(k.panel).drawBehind { drawRect(k.fg, style = Stroke(1.5.dp.toPx())) })
+            }
+            if (status.isNotBlank()) Box(Modifier.align(Alignment.CenterEnd).padding(end = maxOf(10.dp, inset)).background(k.panel).padding(horizontal = 8.dp)) { StatusText(k, status, k.fg) }
             Text(if (right.isNotBlank()) right else "ISO Player", Modifier.align(Alignment.Center).background(k.panel).padding(horizontal = 12.dp), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = k.fg, maxLines = 1)
         }
-        3 -> Row(Modifier.fillMaxWidth().background(k.title ?: k.panel).padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        3 -> Row(Modifier.fillMaxWidth().background(k.title ?: k.panel).padding(horizontal = maxOf(10.dp, inset), vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO PLAYER", fontSize = 10.sp, color = k.text, fontFamily = k.font)
             Spacer(Modifier.weight(1f))
             StatusText(k, status); if (status.isNotBlank()) Spacer(Modifier.width(10.dp))
@@ -225,13 +226,13 @@ private fun TitleStrip(k: Skin, right: String, status: String) {
                 listOf(0.5f, 0.8f, 1f, 0.65f, 0.9f, 0.4f, 0.7f, 0.3f).forEachIndexed { i, v -> drawRect(k.fill, Offset(i * size.width / 8f, size.height * (1 - v)), Size(size.width / 8f - 2f, size.height * v)) }
             }
         }
-        4 -> Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        4 -> Row(Modifier.fillMaxWidth().padding(start = maxOf(16.dp, inset), end = maxOf(16.dp, inset), top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Player", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
             Spacer(Modifier.width(12.dp)); Text(right, Modifier.weight(1f), fontSize = 13.sp, color = k.text, maxLines = 1)
             StatusText(k, status)
         }
         // no title strip: just the status, small, at the top right
-        else -> if (status.isNotBlank()) Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 28.dp, top = 7.dp)) { Spacer(Modifier.weight(1f)); StatusText(k, status) }
+        else -> if (status.isNotBlank()) Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = maxOf(28.dp, inset), top = 7.dp)) { Spacer(Modifier.weight(1f)); StatusText(k, status) }
     }
 }
 

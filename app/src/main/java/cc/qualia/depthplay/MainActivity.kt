@@ -835,9 +835,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     @Composable
     private fun SpeedTestRow() {
         Text("Internet speed", fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
-        Text("How fast the internet comes down to the headset: what Plex away from home gets, and how quickly downloads from outside your network go. " +
-            "Shares and a Plex server at home don't use the internet and are usually faster. Reads throwaway data from Cloudflare's speed test for about ten seconds.",
-            color = dim, fontSize = 13.sp)
+        Text("Takes about 10 seconds. Shares and Plex at home don't use the internet.", color = dim, fontSize = 13.sp)
         Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Pill(if (speedRunning) "Testing…" else if (speedLine.isEmpty()) "Test speed" else "Test again") { if (!speedRunning) runSpeedTest() }
             if (speedLine.isNotEmpty()) Text(speedLine, fontSize = 14.sp)
@@ -2366,7 +2364,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val plain = menuSkin === Skins[0]
             val away = privateView && page == "library" && disc == null
             val k = if (away) menuSkin.copy(panel = lerp(if (plain) Ink else menuSkin.panel, Color(0xFF34103A), 0.5f)) else if (plain) menuSkin.copy(panel = Ink) else menuSkin
-            Box(Modifier.fillMaxSize().skinPanel(if (plain) k.copy(border = Color.Transparent) else k, maxOf(if (plain) 28.dp else k.radius, winCorner))) {
+            val libRound = maxOf(if (plain) 28.dp else k.radius, winCorner)
+            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(libRound)).skinPanel(if (plain) k.copy(border = Color.Transparent) else k, libRound)) {
                 CompositionLocalProvider(LocalContentColor provides k.fg) {
                     Column {
                         TitleBar(k, "", corner = winCorner)
@@ -4537,7 +4536,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         val frac = (positionMs.toFloat() / t.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
         @Composable fun Time(ms: Long) = Text(fmtTime(ms), fontSize = 14.sp * k.fontScale, color = if (k.well) k.fill else k.text, fontFamily = k.font)
         @Composable fun Skip(text: String, by: Long) = Text(if (k.words) "[$text]" else text, Modifier.clickable { seekTo(positionMs + by) }.padding(horizontal = 8.dp, vertical = 10.dp), color = k.fg, fontFamily = k.font, fontSize = if (k.words) 22.sp else 15.sp * k.fontScale)
-        Box(Modifier.fillMaxSize().skinPanel(k, maxOf(if (console) 36.dp else k.radius, winCorner))) {
+        val barRound = maxOf(if (console) 36.dp else k.radius, winCorner)
+        Box(Modifier.fillMaxSize().clip(RoundedCornerShape(barRound)).skinPanel(k, barRound)) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
                 Column {
                     TitleBar(k, fileName.ifBlank { discName }, statusLine(t), corner = winCorner)
@@ -4710,7 +4710,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun Drawer() {
         val s = settings
         val k = playerSkin
-        Box(Modifier.fillMaxSize().skinPanel(k, maxOf(if (k === Skins[0]) 26.dp else k.radius, winCorner))) {
+        val drawerRound = maxOf(if (k === Skins[0]) 26.dp else k.radius, winCorner)
+        Box(Modifier.fillMaxSize().clip(RoundedCornerShape(drawerRound)).skinPanel(k, drawerRound)) {
             CompositionLocalProvider(LocalContentColor provides k.fg) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (s.showStats) StatsBlock()

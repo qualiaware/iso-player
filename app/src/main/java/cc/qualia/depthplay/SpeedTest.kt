@@ -28,13 +28,14 @@ object SpeedTest {
                 while (System.nanoTime() < end) {
                     var c: HttpURLConnection? = null
                     try {
-                        c = URL(DOWN + 100_000_000).openConnection() as HttpURLConnection
+                        // Cloudflare turns down asks of 100 MB or more: take it 50 MB at a time
+                        c = URL(DOWN + 50_000_000).openConnection() as HttpURLConnection
                         c.connectTimeout = 5000; c.readTimeout = 5000
                         c.inputStream.use { inp ->
                             val buf = ByteArray(1 shl 16)
                             while (System.nanoTime() < end) { val n = inp.read(buf); if (n < 0) break; got.addAndGet(n.toLong()) }
                         }
-                    } catch (e: Exception) { Thread.sleep(200) } finally { c?.disconnect() }
+                    } catch (e: Exception) { android.util.Log.i("isoplayer", "speed test: $e"); Thread.sleep(200) } finally { c?.disconnect() }
                 }
             }.also { it.isDaemon = true; it.start() }
         }
