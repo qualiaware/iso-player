@@ -1076,11 +1076,20 @@ class XrScreen(private val activity: Activity, private val events: ScreenEvents)
         try { val p = s.scene.mainPanelEntity; p.setScale(homeScale); p.setPose(hp, Space.REAL_WORLD) } catch (t: Throwable) { }
     }
 
+    /** Shows the app window again once Home Space has put it in its place: a short fade, not a jump. */
+    fun revealWindow() {
+        val p = try { session?.scene?.mainPanelEntity } catch (t: Throwable) { null } ?: return
+        var a = 0f
+        val step = object : Runnable { override fun run() { a = (a + 0.2f).coerceAtMost(1f); try { p.setAlpha(a) } catch (t: Throwable) { }; if (a < 1f) ui.postDelayed(this, 16) } }
+        ui.post(step)
+    }
+
     fun restoreWindow() {
         val s = session ?: return
         try {
             val panel = s.scene.mainPanelEntity
-            panel.setAlpha(1f)
+            // kept hidden through the switch back to Home Space, which moves it about for a moment; revealWindow() shows it after
+            panel.setAlpha(0f)
             try { drawerPanel?.setEnabled(false) } catch (t: Throwable) { }
             panel.sizeInPixels = IntSize2d(1700, 1000)
             try { panel.setScale(homeScale) } catch (t: Throwable) { }

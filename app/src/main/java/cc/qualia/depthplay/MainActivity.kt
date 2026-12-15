@@ -446,7 +446,7 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         try { contentResolver.releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
     }
 
-    override fun onStart() { super.onStart(); xr.watchTracking(true) }
+    override fun onStart() { super.onStart(); xr.watchTracking(true); if (playingTitle == null) xr.revealWindow() }
 
     override fun onStop() {
         super.onStop()
@@ -2169,7 +2169,10 @@ class MainActivity : ComponentActivity(), ScreenEvents {
         xr.dispose()
         xr.restoreWindow()
         xr.enterHomeSpace()
-        lifecycleScope.launch { for (t in listOf(150L, 250L, 400L, 700L)) { delay(t); if (playingTitle == null) xr.reHome() } }
+        lifecycleScope.launch {
+            for (t in listOf(150L, 250L, 400L, 700L)) { delay(t); if (playingTitle == null) xr.reHome() }
+            if (playingTitle == null) xr.revealWindow()
+        }
         playingTitle = null; isPlaying = false; locked = false
         if (engine != 0L) { val h = engine; engine = 0L; Native.destroy(h) }
         disc = null; discUri = null; resumeInfo = null; page = "library"
