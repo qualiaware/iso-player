@@ -4605,6 +4605,9 @@ class MainActivity : ComponentActivity(), ScreenEvents {
     private fun SeekBar(frac: Float, t: Title, modifier: Modifier, k: Skin, onSeek: (Float) -> Unit) {
         var hover by remember { mutableStateOf<Float?>(null) }
         var drag by remember { mutableStateOf<Float?>(null) }
+        // how close the pointer is to the bar's line, across the grab zone: 0 at its top or bottom edge, 1 right on the line
+        var near by remember { mutableStateOf(0f) }
+        var pointerY by remember { mutableStateOf(0.5f) }
         val active = hover != null || drag != null
         val thick by androidx.compose.animation.core.animateDpAsState(seekHeight(k, active), label = "seek")
         // The bar keeps its place in the layout, but the zone that catches the pointer is taller than the bar and spills past it
@@ -4615,6 +4618,8 @@ class MainActivity : ComponentActivity(), ScreenEvents {
                 while (true) {
                     val e = awaitPointerEvent()
                     val x = (e.changes.first().position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val yr = (e.changes.first().position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    pointerY = yr; near = if (drag != null) 1f else (1f - kotlin.math.abs(yr - 0.5f) * 2f).coerceIn(0f, 1f)
                     when (e.type) {
                         PointerEventType.Enter, PointerEventType.Move -> { hover = x; if (drag != null) drag = x }
                         PointerEventType.Exit -> { hover = null }
@@ -4639,13 +4644,39 @@ class MainActivity : ComponentActivity(), ScreenEvents {
             val aimKept = remember { floatArrayOf(0f) }        // where the pointer last was, so the bubble can fade out in place
             if (aim != null) aimKept[0] = aim
             val lastAim = aimKept[0]
+            val closeness by androidx.compose.animation.core.animateFloatAsState(if (active) near else 0f, androidx.compose.animation.core.tween(90), label = "near")
             if (on > 0.01f && k.seek != SeekLook.ASCII) {
                 val a = minOf(shown, lastAim); val b = maxOf(shown, lastAim)
                 Box(Modifier.offset(x = maxWidth * a).width(maxWidth * (b - a)).height(thick).alpha(on * 0.45f).background(k.fill, RoundedCornerShape(thick / 2)))
+                // The bar reaching for the pointer: a soft bulge around it that swells the nearer the pointer comes to the line, and
+                // a dotted tether out to where the pointer really is, strongest at the edge of the grab zone ("I can see you out here").
+                val fillC = k.fill; val py = pointerY
+                androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().requiredHeight(SEEK_GRAB)) {
+                    val cx = size.width * lastAim; val cy = size.height / 2f
+                    val base = thick.toPx() / 2f; val swell = 10.dp.toPx() * (0.25f + 0.75f * closeness) * on; val sigma = 26.dp.toPx()
+                    val path = androidx.compose.ui.graphics.Path()
+                    val x0 = (cx - sigma * 3f).coerceAtLeast(0f); val x1 = (cx + sigma * 3f).coerceAtMost(size.width)
+                    fun half(x: Float): Float { val d = (x - cx) / sigma; return base + swell * kotlin.math.exp(-d * d) }
+                    var x = x0; path.moveTo(x0, cy - base)
+                    while (x <= x1) { path.lineTo(x, cy - half(x)); x += 2f }
+                    x = x1; while (x >= x0) { path.lineTo(x, cy + half(x)); x -= 2f }
+                    path.close()
+                    drawPath(path, fillC.copy(alpha = (0.30f + 0.35f * closeness) * on))
+                    drawPath(path, Color.White.copy(alpha = (0.25f + 0.5f * closeness) * on), style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
+                    // the tether: from the pointer to the edge of the bulge, fading as the pointer reaches the line
+                    val pyPx = size.height * py; val edge = if (pyPx < cy) cy - half(cx) else cy + half(cx)
+                    val tether = (1f - closeness) * on
+                    if (tether > 0.03f && kotlin.math.abs(pyPx - edge) > 3.dp.toPx() && (pyPx - cy) * (edge - cy) > 0f) {
+                        drawLine(Color.White.copy(alpha = 0.75f * tether), androidx.compose.ui.geometry.Offset(cx, edge), androidx.compose.ui.geometry.Offset(cx, pyPx), 2.dp.toPx(),
+                            pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx())), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                        drawCircle(Color.White.copy(alpha = 0.9f * tether), 3.5.dp.toPx(), androidx.compose.ui.geometry.Offset(cx, pyPx))
+                    }
+                }
                 val knob = 12.dp + 6.dp * on
                 Box(Modifier.offset(x = maxWidth * shown - knob / 2).size(knob).alpha(on).background(Color.White, CircleShape).border(2.dp, k.fill, CircleShape))
-                val ring = 26.dp
-                Box(Modifier.offset(x = maxWidth * lastAim - ring / 2).size(ring).alpha(on).border(2.5.dp, Color.White, CircleShape).background(Color.White.copy(alpha = 0.18f), CircleShape))
+                // the ring where a pinch would land grows as the pointer closes in
+                val ring = 16.dp + 12.dp * closeness
+                Box(Modifier.offset(x = maxWidth * lastAim - ring / 2).size(ring).alpha(on).border(2.5.dp, Color.White, CircleShape).background(Color.White.copy(alpha = 0.10f + 0.15f * closeness), CircleShape))
             }
             if (on > 0.01f) Text(fmtTime((lastAim * t.durationMs).toLong()),
                 Modifier.offset(x = (maxWidth * lastAim - 32.dp).coerceIn(0.dp, maxWidth - 64.dp), y = -(thick / 2 + 22.dp)).alpha(on)
