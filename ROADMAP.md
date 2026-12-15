@@ -107,6 +107,10 @@ Versions: 0.x is a bigger step, 0.x.y is fixes and small changes on top of it. 1
 
 - Downloads carry on with the glasses asleep, progress in the library header, Up next with arrows to change the order (moved ahead, it takes over), sorting for finished downloads, and Recenter that works in a dark room.
 
+## Done in 0.15.2
+
+- A seek bar that is easier to grab and reaches for the pointer, download speed and time left, play from Downloads, file size in the stats, an internet speed test, themes that fit the rounded window corners, and no flash of the library window when a video closes.
+
 ## Next
 
 - Versions for TV episodes (the same episode on Plex and a share shown once).
